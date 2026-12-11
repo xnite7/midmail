@@ -1,0 +1,11 @@
+[package]
+name = "midmail-host"
+version.workspace = true
+edition.workspace = true
+description = "Chrome/Edge native-messaging host: serves fresh OTP codes from the midmail cache to the browser extension."
+
+[dependencies]
+midmail-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"

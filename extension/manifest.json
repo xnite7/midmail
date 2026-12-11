@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "midmail OTP fill",
+  "description": "Fill one-time codes from your midmail inbox, like iPhone's Fill from Email.",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuaFrUOte+vjrg7t9kQNjxv9NBq9UcEsahleY89z/btX7B1Anh0Y0q8Zopju4+gMtC5dUOjFYiZ9NtNt60Cf1gwH71M6d7eaQqvv8CR63YIUChV1hIGBHpYaRrZFKYdRt58xiU9fIOrQmumezkU7g8oLi5VfkGeL+6+U6xs4P/nuwhTNfO8/er/n02vjX7h9jJbWDDsFwUNWb4KUSnoGTwS3saQvgJSuC9Vgj5oswmyHjtoTVdTnVrwb46nprHWmrf6Eb+gGqJfX67KDZQGag63ALmGOfXLyVRJMg71zGoTpI1Ke64Eq+YJvOm5qUCXbkKuaOqmJlqhcuyUNDQakMkwIDAQAB",
+  "permissions": [
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_title": "midmail OTP fill",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png"
+    }
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  }
+}

@@ -1,0 +1,6 @@
+# GPUI (gpui-pre 0.3.x) uses unstable std APIs, so the app needs nightly.
+# rustup reads this file and installs the right toolchain automatically.
+[toolchain]
+channel = "nightly-2026-12-08"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
