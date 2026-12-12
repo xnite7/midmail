@@ -56,7 +56,7 @@ fn open_main(store: &Entity<Store>, wins: &Rc<RefCell<Windows>>, select: Option<
         window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
-    let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+    let task = open_clear(opts, cx, move |window, cx| {
         cx.new(|cx| MailView::new(store.clone(), window, cx))
     });
     cx.spawn(async move |cx| {
@@ -141,7 +141,7 @@ fn open_widget_at(
     };
     let (store_a, wins_a) = (store.clone(), wins.clone());
     let (store_b, wins_b) = (store.clone(), wins.clone());
-    let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+    let task = open_clear(opts, cx, move |window, cx| {
         let open: Rc<dyn Fn(Option<String>, &mut App)> = Rc::new(move |select, cx| open_main(&store_a, &wins_a, select, cx));
         let (s2, w2) = (store_b.clone(), wins_b.clone());
         let swap: Rc<dyn Fn(Shape, &mut App)> = Rc::new(move |sh, cx| swap_widget(&s2, &w2, sh, cx));
@@ -326,6 +326,29 @@ fn setup_updates(store: &Entity<Store>, wins: &Rc<RefCell<Windows>>, cx: &mut Ap
         }
     })
     .detach();
+}
+
+/// Like `gpui_kit::open_window`, but the root surface stays see-through: the kit's Root paints the
+/// theme background over the whole window, which turned the floating widget into a white box.
+fn open_clear<V: Render>(
+    options: WindowOptions,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+) -> Task<anyhow::Result<(AnyWindowHandle, Entity<V>)>> {
+    let built = Rc::new(RefCell::new(None));
+    let window = cx.open_window(options, {
+        let built = built.clone();
+        move |window, cx| {
+            let view = build(window, cx);
+            *built.borrow_mut() = Some(view.clone());
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx).bg(transparent_black()))
+        }
+    });
+    cx.spawn(async move |_| {
+        let window = window.await?;
+        let view = built.borrow_mut().take().ok_or_else(|| anyhow::anyhow!("window build closure did not run"))?;
+        Ok((window.into(), view))
+    })
 }
 
 fn main() {
