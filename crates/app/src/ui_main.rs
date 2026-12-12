@@ -10,7 +10,7 @@ use gpui_kit::*;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Icon;
 use midmail_core::extras::{self, UnsubPlan};
-use midmail_core::prefs::AlertStyle;
+use midmail_core::prefs::{AlertStyle, ThemePref};
 use midmail_core::{labels, otp, Draft, Message, Provider, ReplyTo, View};
 
 use std::time::Duration;
@@ -45,6 +45,51 @@ fn glyph(name: &str, size: f32, color: Hsla) -> Svg {
 /// Hover text for things that aren't obvious. `.tooltip(tip("..."))` on any id'd element.
 fn tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |window, cx| Tooltip::new(text).build(window, cx)
+}
+
+/// Short form of a link for display: "site.com/path…" on one line.
+fn short_url(u: &str) -> String {
+    let s = u.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
+    let s = s.split(['?', '#']).next().unwrap_or(s).trim_end_matches('/');
+    if s.chars().count() > 42 {
+        format!("{}…", s.chars().take(40).collect::<String>())
+    } else {
+        s.to_string()
+    }
+}
+
+/// Email body with clickable links, each shortened so a tracking URL doesn't eat five lines.
+fn linkify(id: &'static str, body: &str) -> AnyElement {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r#"https?://[^\s<>"'\])]+"#).unwrap());
+    let mut text = String::new();
+    let mut ranges = vec![];
+    let mut urls = vec![];
+    let mut last = 0;
+    for m in re.find_iter(body) {
+        let url = m.as_str().trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        text.push_str(&body[last..m.start()]);
+        let short = short_url(url);
+        let start = text.len();
+        text.push_str(&short);
+        ranges.push(start..text.len());
+        urls.push(url.to_string());
+        last = m.start() + url.len();
+    }
+    text.push_str(&body[last..]);
+    let link = HighlightStyle {
+        color: Some(hsla(0.903, 0.85, 0.6, 1.)),
+        underline: Some(UnderlineStyle { thickness: px(1.), color: Some(hsla(0.903, 0.85, 0.6, 0.5)), wavy: false }),
+        ..Default::default()
+    };
+    let highlights: Vec<_> = ranges.iter().map(|r| (r.clone(), link)).collect();
+    InteractiveText::new(id, StyledText::new(text).with_highlights(highlights))
+        .on_click(ranges, move |ix, _, _| {
+            if let Some(u) = urls.get(ix) {
+                util::open_path(std::path::Path::new(u));
+            }
+        })
+        .into_any_element()
 }
 
 /// What a dragged row carries.
@@ -109,6 +154,7 @@ pub struct MailView {
     ai_busy: bool,
     sig_edit: Option<(String, Entity<TextareaState>)>,
     settings: Option<SettingsState>,
+    glass_applied: Option<bool>,
     list_scroll: UniformListScrollHandle,
     list_smooth: Smooth,
     reader_smooth: Smooth,
@@ -188,6 +234,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
             ai_busy: false,
             sig_edit: None,
             settings: None,
+            glass_applied: None,
             list_scroll: list_scroll.clone(),
             list_smooth: Smooth::new(list_scroll.0.borrow().base_handle.clone()),
             reader_smooth: Smooth::new(ScrollHandle::new()),
@@ -620,7 +667,21 @@ subs.push(cx.observe(&store, |this, store, cx| {
                             .child(tab("tab-snz", "Snoozed", c.snoozed, View::Snoozed, view == View::Snoozed, cx))
                     })
                     // empty space = drag the window by it
-                    .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+                    .child(
+                        div()
+                            .id("drag")
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag)
+                            // belt and braces: also move the window ourselves (double-click = maximize)
+                            .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                                if ev.click_count >= 2 {
+                                    window.zoom_window();
+                                } else {
+                                    window.start_window_move();
+                                }
+                            }),
+                    )
                     .when(multi, |d| {
                         d.child(
                             Button::new("acct")
@@ -752,7 +813,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
                 .items_center()
                 .justify_center()
                 .text_color(th.muted_foreground)
-                .child(img(util::wordmark_path()).w(px(220.)).opacity(0.9))
+                .child(img(if cx.theme().is_dark() { util::wordmark_light_path() } else { util::wordmark_path() }).w(px(220.)).opacity(0.9))
                 .child(text)
                 .into_any_element();
         }
@@ -774,6 +835,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
                         let (m_arch, m_snz, m_trash, m_un, m_pin, m_mute) = (m.clone(), m.clone(), m.clone(), m.clone(), m.clone(), m.clone());
                         let drag_m = m.clone();
                         let pills = labels::labels(&m);
+                        let dark = th.is_dark();
                         let has_att = !m.extra.attachments.is_empty();
                         let snoozed = m.snoozed_until > midmail_core::now();
                         let weight = if m.unread { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
@@ -839,8 +901,8 @@ subs.push(cx.observe(&store, |this, store, cx| {
                                                             .px_2()
                                                             .rounded_full()
                                                             .text_xs()
-                                                            .bg(hsla(l.hue, 0.75, 0.90, 1.))
-                                                            .text_color(hsla(l.hue, 0.65, 0.30, 1.))
+                                                            .bg(if dark { hsla(l.hue, 0.45, 0.24, 1.) } else { hsla(l.hue, 0.75, 0.90, 1.) })
+                                                            .text_color(if dark { hsla(l.hue, 0.8, 0.82, 1.) } else { hsla(l.hue, 0.65, 0.30, 1.) })
                                                             .tooltip(tip(l.tip))
                                                             .child(l.name)
                                                     }))
@@ -1080,7 +1142,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
                                     .child(div().text_xs().text_color(th.muted_foreground).child(util::full_time(m.date))),
                             )
                             .when_some(summary, |d, t| {
-                                d.child(div().px_3().py_2().rounded_lg().bg(hsla(0.72, 0.8, 0.95, 1.)).text_sm().child(t.clone()))
+                                d.child(div().px_3().py_2().rounded_lg().bg(hsla(0.72, 0.8, 0.62, 0.14)).text_sm().child(t.clone()))
                             })
                             .when_some(invite, |d, inv| {
                                 d.child(
@@ -1135,7 +1197,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
                                         })),
                                 ))
                             })
-                            .child(div().text_sm().line_height(relative(1.6)).child(body)),
+                            .child(div().text_sm().line_height(relative(1.6)).child(linkify("body-text", &body))),
                     ),
             )
             .into_any_element()
@@ -1340,7 +1402,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
                 .bg(th.background.opacity(0.92))
                 .shadow_lg()
                 .tooltip(tip(hint))
-                .drag_over::<DragRow>(|d, _, _, _| d.bg(hsla(0.72, 0.85, 0.90, 1.)).border_color(hsla(0.72, 0.8, 0.62, 1.)))
+                .drag_over::<DragRow>(|d, _, _, _| d.bg(hsla(0.72, 0.85, 0.62, 0.25)).border_color(hsla(0.72, 0.8, 0.62, 1.)))
                 .flex_row()
                 .gap_2()
                 .child(glyph(icon, 16., th.foreground))
@@ -1380,7 +1442,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
             .items_center()
             .justify_center()
             .gap_3()
-            .child(img(util::wordmark_path()).w(px(260.)))
+            .child(img(if cx.theme().is_dark() { util::wordmark_light_path() } else { util::wordmark_path() }).w(px(260.)))
             .child(div().text_color(th.muted_foreground).child("Connect an account. That's the whole setup."))
             .child(
                 div()
@@ -1561,6 +1623,21 @@ subs.push(cx.observe(&store, |this, store, cx| {
                                     .child(div().flex().gap_3().child(div().flex_1().child(field("While a window is open", &poll_a))).child(div().flex_1().child(field("In the background", &poll_i)))),
                             )
                             .child(
+                                card("Appearance", None)
+                                    .child(toggle("t-sys", "Match Windows", "Light or dark, whatever Windows is set to", prefs.theme == ThemePref::System, cx, |this, cx| {
+                                        this.store.update(cx, |s, cx| s.set_prefs(|p| p.theme = ThemePref::System, cx))
+                                    }))
+                                    .child(toggle("t-light", "Light", "Always light", prefs.theme == ThemePref::Light, cx, |this, cx| {
+                                        this.store.update(cx, |s, cx| s.set_prefs(|p| p.theme = ThemePref::Light, cx))
+                                    }))
+                                    .child(toggle("t-dark", "Dark", "Always dark", prefs.theme == ThemePref::Dark, cx, |this, cx| {
+                                        this.store.update(cx, |s, cx| s.set_prefs(|p| p.theme = ThemePref::Dark, cx))
+                                    }))
+                                    .child(toggle("t-glass", "Translucent glass", "See-through window with your desktop blurred behind it", prefs.glass, cx, |this, cx| {
+                                        this.store.update(cx, |s, cx| s.set_prefs(|p| p.glass = !p.glass, cx))
+                                    })),
+                            )
+                            .child(
                                 card("Notifications and widget", None)
                                     .child(toggle("t-notif", "Desktop notifications", "A ping for new mail from people and for codes", notifications, cx, |this, _| {
                                         if let Some(s) = this.settings.as_mut() {
@@ -1604,6 +1681,14 @@ subs.push(cx.observe(&store, |this, store, cx| {
 
 impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let glass = self.store.read(cx).prefs.glass;
+        if self.glass_applied != Some(glass) {
+            self.glass_applied = Some(glass);
+            window.set_background_appearance(if glass { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Transparent });
+        }
+        let dark = cx.theme().is_dark();
+        // glass lets the blurred desktop through
+        let alpha = if glass { 0.62 } else { 0.97 };
         let a = self.list_smooth.step();
         let b = self.reader_smooth.step();
         let c = self.settings_smooth.step();
@@ -1709,21 +1794,21 @@ impl Render for MailView {
                 div()
                     .relative()
                     .size_full()
-                    .rounded_2xl()
+                    .map(|d| if glass { d.rounded(px(8.)) } else { d.rounded_2xl() })
                     .overflow_hidden()
-                    .bg(linear_gradient(
-                        135.,
-                        linear_color_stop(hsla(0.72, 0.85, 0.90, 0.97), 0.),
-                        linear_color_stop(hsla(0.56, 0.85, 0.91, 0.97), 1.),
-                    ))
-                    .child(img(util::wordmark_path()).absolute().right(px(32.)).bottom(px(26.)).w(px(190.)).opacity(0.10))
+                    .bg(if dark {
+                        linear_gradient(135., linear_color_stop(hsla(0.76, 0.35, 0.11, alpha), 0.), linear_color_stop(hsla(0.62, 0.35, 0.09, alpha), 1.))
+                    } else {
+                        linear_gradient(135., linear_color_stop(hsla(0.72, 0.85, 0.90, alpha), 0.), linear_color_stop(hsla(0.56, 0.85, 0.91, alpha), 1.))
+                    })
+                    .child(img(if dark { util::wordmark_light_path() } else { util::wordmark_path() }).absolute().right(px(32.)).bottom(px(26.)).w(px(190.)).opacity(0.10))
                     .child(
                         div()
                             .size_full()
                             .flex()
                             .flex_col()
                             .pt_3()
-                            .bg(th.background.opacity(0.55))
+                            .bg(th.background.opacity(if glass { 0.28 } else { 0.55 }))
                             .child(top)
                             .child(body),
                     )

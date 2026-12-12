@@ -78,6 +78,10 @@ pub fn avatar(m: &Message, s: f32, cx: &App) -> AnyElement {
     match logo::classify(&m.from_name, &m.from_addr, m.bulk) {
         Sender::Human => person(s, cx),
         Sender::Brand(b, domain) => match logo::cached(&domain) {
+            // near-black logos (X, GitHub, Patreon…) would vanish on dark: draw them in the text colour
+            Some(p) if cx.theme().is_dark() && b.color & 0xff_ff_ff < 0x30_30_30 && p.extension().is_some_and(|e| e == "svg") => {
+                div().size(px(s)).flex_none().flex().items_center().justify_center().child(svg().external_path(p.to_string_lossy().to_string()).size(px(s * 0.72)).text_color(cx.theme().foreground)).into_any_element()
+            }
             Some(p) => logo_tile(s, p),
             None => flat_glyph(s, b.color, b.glyph),
         },

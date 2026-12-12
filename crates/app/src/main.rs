@@ -53,7 +53,7 @@ fn open_main(store: &Entity<Store>, wins: &Rc<RefCell<Windows>>, select: Option<
         titlebar: None,
         window_min_size: Some(size(px(860.), px(520.))),
         // frameless + transparent: the rounded glass panel is drawn by the app
-        window_background: WindowBackgroundAppearance::Transparent,
+        window_background: if store.read(cx).prefs.glass { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Transparent },
         ..Default::default()
     };
     let task = open_clear(opts, cx, move |window, cx| {
@@ -351,6 +351,22 @@ fn open_clear<V: Render>(
     })
 }
 
+/// Light/dark from the setting (System follows Windows).
+pub fn apply_theme(pref: midmail_core::prefs::ThemePref, cx: &mut App) {
+    use midmail_core::prefs::ThemePref;
+    let dark = match pref {
+        ThemePref::Dark => true,
+        ThemePref::Light => false,
+        ThemePref::System => matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
+    };
+    let want = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+    if Theme::global(cx).is_dark() != dark {
+        Theme::change(want, None, cx);
+        Theme::global_mut(cx).font_family = "Inter".into();
+        cx.refresh_windows();
+    }
+}
+
 fn main() {
     // Single instance: a second launch would double-poll your mail, so it just exits.
     // After a self-update the old process is still closing; give it a few seconds.
@@ -396,6 +412,24 @@ fn main() {
 
         let store = cx.new(|_| Store::new(engine.clone()));
         let wins = Rc::new(RefCell::new(Windows::default()));
+        apply_theme(store.read(cx).prefs.theme, cx);
+        // follow the setting, and Windows itself when on System
+        {
+            let st = store.clone();
+            cx.observe(&store, move |s, cx| {
+                let t = s.read(cx).prefs.theme;
+                apply_theme(t, cx);
+            })
+            .detach();
+            cx.spawn(async move |cx| loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                cx.update(|cx| {
+                    let t = st.read(cx).prefs.theme;
+                    apply_theme(t, cx);
+                });
+            })
+            .detach();
+        }
 
         // engine events -> store (both windows observe the store)
         let store_for_events = store.clone();

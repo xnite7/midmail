@@ -12,6 +12,20 @@ pub enum AlertStyle {
     Toast,
 }
 
+/// Light / dark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemePref {
+    /// follow Windows
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+fn yes() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prefs {
     /// false = floating: always top-right, above everything, toasts on new mail.
@@ -26,11 +40,16 @@ pub struct Prefs {
     pub desktop_on_top: bool,
     #[serde(default)]
     pub alert_style: AlertStyle,
+    #[serde(default)]
+    pub theme: ThemePref,
+    /// see-through window with the desktop blurred behind it
+    #[serde(default = "yes")]
+    pub glass: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { desktop_mode: false, keep_expanded: false, desktop_on_top: false, alert_style: AlertStyle::Notch }
+        Self { desktop_mode: false, keep_expanded: false, desktop_on_top: false, alert_style: AlertStyle::Notch, theme: ThemePref::System, glass: true }
     }
 }
 

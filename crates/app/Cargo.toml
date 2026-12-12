@@ -9,6 +9,7 @@ name = "midmail"
 path = "src/main.rs"
 
 [dependencies]
+regex = "1"
 midmail-core = { path = "../core" }
 gpui-kit = "0.13"
 anyhow = "1"
