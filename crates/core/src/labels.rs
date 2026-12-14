@@ -20,8 +20,15 @@ const EVENT: Label = Label { name: "event", hue: 0.75, tip: "Calendar invitation
 const WORK: Label = Label { name: "work", hue: 0.62, tip: "A person at a company" };
 const SOCIAL: Label = Label { name: "social", hue: 0.88, tip: "Social network or community" };
 
+/// Whole-word-ish match: "boarding" must not fire on "onboarding".
 fn has(s: &str, words: &[&str]) -> bool {
-    words.iter().any(|w| s.contains(w))
+    words.iter().any(|w| {
+        s.match_indices(w).any(|(i, _)| {
+            let before = s[..i].chars().next_back();
+            let after = s[i + w.len()..].chars().next();
+            !before.is_some_and(|c| c.is_alphanumeric()) && !after.is_some_and(|c| c.is_alphanumeric())
+        })
+    })
 }
 
 const SOCIAL_BRANDS: &[&str] = &["LinkedIn", "Facebook", "Instagram", "Discord", "X", "WhatsApp", "Roblox", "YouTube"];
@@ -70,6 +77,7 @@ mod tests {
         assert_eq!(labels(&b)[0].name, "work");
         assert!(labels(&msg("no-reply@accounts.snapchat.com", "Snapchat Login Verification Code", false)).iter().all(|l| l.name != "work"));
         assert!(labels(&msg("omar@gmail.com", "yo", false)).is_empty());
+        assert!(labels(&msg("omar@gmail.com", "Welcome aboard: your onboarding", false)).iter().all(|l| l.name != "travel"));
         let mut n = msg("news@theverge.com", "Today's top stories", true);
         n.extra.unsub = "<https://x>".into();
         assert_eq!(labels(&n)[0].name, "newsletter");

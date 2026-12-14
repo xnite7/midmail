@@ -160,7 +160,8 @@ pub fn classify(name: &str, from_addr: &str, bulk: bool) -> Sender {
     if personal && !bulk {
         return Sender::Human;
     }
-    if !personal && !bulk && looks_human(name, from_addr) {
+    // a real name on a matching company address is a person even if their mail looks bulk-ish
+    if !personal && looks_human(name, from_addr) {
         return Sender::Human;
     }
     Sender::Bot(domain)
