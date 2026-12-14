@@ -710,9 +710,9 @@ subs.push(cx.observe(&store, |this, store, cx| {
                     .pl_4()
                     // room for the window's own – ▢ ✕ on the right
                     .pr(px(120.))
-                    .h(px(60.))
+                    .h(px(52.))
                     .when(!bare, |d| {
-                        d.child(img(if cx.theme().is_dark() { util::wordmark_light_path() } else { util::wordmark_path() }).h(px(18.)).w(px(18. * WORDMARK_RATIO)).flex_none().mr_3())
+                        d.child(img(if cx.theme().is_dark() { util::wordmark_light_path() } else { util::wordmark_path() }).h(px(28.)).w(px(28. * WORDMARK_RATIO)).flex_none().mr_3())
                             .child(tab("tab-imp", "Important", c.important_unread, View::Important, view == View::Important, cx))
                             .child(tab("tab-oth", "Other", c.other_unread, View::Other, view == View::Other, cx))
                             .child(tab("tab-snz", "Snoozed", c.snoozed, View::Snoozed, view == View::Snoozed, cx))
@@ -1894,7 +1894,7 @@ impl Render for MailView {
                             .size_full()
                             .flex()
                             .flex_col()
-                            .pt_3()
+
                             .bg(th.background.opacity(if glass { 0.28 } else { 0.55 }))
                             .child(top)
                             .child(body),
