@@ -53,7 +53,7 @@ fn open_main(store: &Entity<Store>, wins: &Rc<RefCell<Windows>>, select: Option<
         titlebar: None,
         window_min_size: Some(size(px(860.), px(520.))),
         // frameless + transparent: the rounded glass panel is drawn by the app
-        window_background: if store.read(cx).prefs.glass { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Transparent },
+        window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
     let task = open_clear(opts, cx, move |window, cx| {

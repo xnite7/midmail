@@ -235,3 +235,43 @@ pub fn clear_window_chrome(window: &gpui_kit::Window) {
 
 #[cfg(not(windows))]
 pub fn clear_window_chrome(_window: &gpui_kit::Window) {}
+
+/// Glass without the lag. Windows' acrylic blur-behind (what GPUI's Blurred uses) stutters while
+/// the mouse moves on Windows 10; the plain blur-behind accent is the same see-through blur,
+/// drawn by DWM without that cost.
+#[cfg(windows)]
+pub fn smooth_blur(window: &gpui_kit::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    #[repr(C)]
+    struct Accent {
+        state: u32,
+        flags: u32,
+        color: u32,
+        anim: u32,
+    }
+    #[repr(C)]
+    struct Data {
+        attrib: u32,
+        data: *mut core::ffi::c_void,
+        size: usize,
+    }
+    let Ok(h) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::Win32(w) = h.as_raw() else { return };
+    let hwnd = w.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: looks up a documented-in-practice user32 export and calls it on our own window
+    unsafe {
+        let user32 = GetModuleHandleA(c"user32.dll".as_ptr() as *const u8);
+        if user32.is_null() {
+            return;
+        }
+        let Some(f) = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr() as *const u8) else { return };
+        let f: unsafe extern "system" fn(windows_sys::Win32::Foundation::HWND, *mut Data) -> i32 = std::mem::transmute(f);
+        let mut accent = Accent { state: 3, flags: 0, color: 0, anim: 0 }; // ACCENT_ENABLE_BLURBEHIND
+        let mut d = Data { attrib: 0x13, data: &mut accent as *mut Accent as *mut _, size: std::mem::size_of::<Accent>() };
+        f(hwnd, &mut d);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn smooth_blur(_window: &gpui_kit::Window) {}

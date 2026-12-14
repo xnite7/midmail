@@ -1769,7 +1769,10 @@ impl Render for MailView {
         let glass = self.store.read(cx).prefs.glass;
         if self.glass_applied != Some(glass) {
             self.glass_applied = Some(glass);
-            window.set_background_appearance(if glass { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Transparent });
+            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+            if glass {
+                util::smooth_blur(window);
+            }
         }
         let dark = cx.theme().is_dark();
         // glass lets the blurred desktop through
