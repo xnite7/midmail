@@ -206,7 +206,7 @@ impl Store {
                 self.engine.mark_read(&m, true);
             }
             // mail saved by older builds lost its links: grab a fresh copy once
-            let stale = m.account_id.starts_with("gmail:") && !m.body.contains(midmail_core::html::LINK_OPEN) && self.refetched.insert(m.id.clone());
+            let stale = m.account_id.starts_with("gmail:") && !m.body.starts_with(midmail_core::html::FORMATTED) && self.refetched.insert(m.id.clone());
             if stale {
                 let rx = self.engine.refetch(&m);
                 cx.spawn(async move |this, cx| {

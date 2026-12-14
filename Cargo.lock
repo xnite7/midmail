@@ -4634,11 +4634,13 @@ dependencies = [
  "chrono",
  "global-hotkey",
  "gpui-kit",
+ "image",
  "midmail-core",
  "notify-rust",
  "raw-window-handle",
  "regex",
  "tray-icon",
+ "windows 0.61.3",
  "windows-sys 0.59.0",
  "winresource",
 ]

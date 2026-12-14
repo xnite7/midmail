@@ -25,7 +25,7 @@ use crate::util;
 /// no centred column any more: the list uses the whole window
 const ACCT_W: f32 = 170.;
 /// width / height of the midmail wordmark
-const WORDMARK_RATIO: f32 = 2.75;
+const WORDMARK_RATIO: f32 = 2.73;
 const DATE_W: f32 = 84.;
 const COLUMN_W: f32 = 100_000.0;
 
@@ -61,7 +61,7 @@ fn short_url(u: &str) -> String {
 }
 
 /// Email body with clickable links, each shortened so a tracking URL doesn't eat five lines.
-fn linkify(id: &'static str, body: &str) -> AnyElement {
+fn linkify(id: impl Into<ElementId>, body: &str) -> AnyElement {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| regex::Regex::new(r#"https?://[^\s<>"'\])]+"#).unwrap());
     let mut text = String::new();
@@ -133,13 +133,103 @@ fn linkify(id: &'static str, body: &str) -> AnyElement {
         underline: Some(UnderlineStyle { thickness: px(1.), color: Some(hsla(0.903, 0.85, 0.6, 0.5)), wavy: false }),
         ..Default::default()
     };
-    let highlights: Vec<_> = ranges.iter().map(|r| (r.clone(), link)).collect();
+    // bold markers: drop them, remap link ranges, and remember the bold spans
+    use midmail_core::html::{BOLD_CLOSE, BOLD_OPEN};
+    let mut map = vec![0usize; text.len() + 1];
+    let mut clean = String::with_capacity(text.len());
+    let mut bolds = vec![];
+    let mut bold_from: Option<usize> = None;
+    for (i, c) in text.char_indices() {
+        map[i] = clean.len();
+        match c {
+            BOLD_OPEN => bold_from = Some(clean.len()),
+            BOLD_CLOSE => {
+                if let Some(f) = bold_from.take() {
+                    if clean.len() > f {
+                        bolds.push(f..clean.len());
+                    }
+                }
+            }
+            _ => clean.push(c),
+        }
+    }
+    map[text.len()] = clean.len();
+    if let Some(f) = bold_from {
+        bolds.push(f..clean.len());
+    }
+    let ranges: Vec<_> = ranges.iter().map(|r| map[r.start]..map[r.end]).collect();
+    let text = clean;
+    let strong = HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
+    let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = bolds.into_iter().map(|r| (r, strong)).collect();
+    // links win where they overlap bold
+    highlights.retain(|(b, _)| !ranges.iter().any(|l| l.start < b.end && b.start < l.end));
+    highlights.extend(ranges.iter().map(|r| (r.clone(), link)));
+    highlights.sort_by_key(|(r, _)| r.start);
     InteractiveText::new(id, StyledText::new(text).with_highlights(highlights))
         .on_click(ranges, move |ix, _, _| {
             if let Some(u) = urls.get(ix) {
                 util::open_path(std::path::Path::new(u));
             }
         })
+        .into_any_element()
+}
+
+/// Email body with its shape: headings bigger, paragraphs spaced, bold and links kept.
+fn rich_body(body: &str) -> AnyElement {
+    use midmail_core::html::{FORMATTED, HEAD};
+    enum Block {
+        Head(u8, String),
+        Para(String),
+    }
+    let mut blocks: Vec<Block> = vec![];
+    let mut para = String::new();
+    let flush = |para: &mut String, blocks: &mut Vec<Block>| {
+        let t = para.trim_end().to_string();
+        if !t.trim().is_empty() {
+            blocks.push(Block::Para(t));
+        }
+        para.clear();
+    };
+    for line in body.trim_start_matches(FORMATTED).lines() {
+        if let Some(rest) = line.strip_prefix(HEAD) {
+            let mut ch = rest.chars();
+            let level = ch.next().and_then(|c| c.to_digit(10)).unwrap_or(2) as u8;
+            let text = ch.as_str().trim().to_string();
+            flush(&mut para, &mut blocks);
+            // a "heading" that is really a paragraph in a big font
+            if text.chars().count() > 140 {
+                blocks.push(Block::Para(text));
+            } else if !text.is_empty() {
+                blocks.push(Block::Head(level, text));
+            }
+        } else if line.trim().is_empty() {
+            flush(&mut para, &mut blocks);
+        } else {
+            if !para.is_empty() {
+                para.push('\n');
+            }
+            para.push_str(line);
+        }
+    }
+    flush(&mut para, &mut blocks);
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .children(blocks.into_iter().enumerate().map(|(i, b)| match b {
+            Block::Head(l, t) => div()
+                .pt(px(if i == 0 { 0. } else { 6. }))
+                .font_weight(if l == 1 { FontWeight::BOLD } else { FontWeight::SEMIBOLD })
+                .line_height(relative(1.25))
+                .map(|d| match l {
+                    1 => d.text_2xl(),
+                    2 => d.text_xl(),
+                    _ => d.text_lg(),
+                })
+                .child(linkify(("body-h", i), &t))
+                .into_any_element(),
+            Block::Para(t) => div().text_sm().line_height(relative(1.65)).child(linkify(("body-p", i), &t)).into_any_element(),
+        }))
         .into_any_element()
 }
 
@@ -205,6 +295,11 @@ pub struct MailView {
     ai_busy: bool,
     sig_edit: Option<(String, Entity<TextareaState>)>,
     settings: Option<SettingsState>,
+    /// right-click menu: which mail, where
+    ctx_menu: Option<(Message, Point<Pixels>)>,
+    /// big attachment preview: (name, file, preview image)
+    lightbox: Option<(String, String, Option<std::path::PathBuf>)>,
+    thumbs_asked: std::collections::HashSet<String>,
     glass_applied: Option<bool>,
     list_scroll: UniformListScrollHandle,
     list_smooth: Smooth,
@@ -285,6 +380,9 @@ subs.push(cx.observe(&store, |this, store, cx| {
             ai_busy: false,
             sig_edit: None,
             settings: None,
+            ctx_menu: None,
+            lightbox: None,
+            thumbs_asked: Default::default(),
             glass_applied: None,
             list_scroll: list_scroll.clone(),
             list_smooth: Smooth::new(list_scroll.0.borrow().base_handle.clone()),
@@ -334,7 +432,11 @@ subs.push(cx.observe(&store, |this, store, cx| {
 
     fn close_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Esc peels one layer at a time: modal → menu → compose → reader
-        if self.splash.is_some() || self.store.read(cx).connecting {
+        if self.lightbox.is_some() {
+            self.lightbox = None;
+        } else if self.ctx_menu.is_some() {
+            self.ctx_menu = None;
+        } else if self.splash.is_some() || self.store.read(cx).connecting {
             self.splash = None;
             self.store.update(cx, |s, _| s.connecting = false);
         } else if self.sig_edit.is_some() {
@@ -712,7 +814,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
                     .pr(px(120.))
                     .h(px(52.))
                     .when(!bare, |d| {
-                        d.child(img(if cx.theme().is_dark() { util::wordmark_light_path() } else { util::wordmark_path() }).h(px(28.)).w(px(28. * WORDMARK_RATIO)).flex_none().mr_3())
+                        d.child(img(util::wordmark_png(cx.theme().is_dark())).h(px(28.)).w(px(28. * WORDMARK_RATIO)).flex_none().mr_3().mt(px(-3.)))
                             .child(tab("tab-imp", "Important", c.important_unread, View::Important, view == View::Important, cx))
                             .child(tab("tab-oth", "Other", c.other_unread, View::Other, view == View::Other, cx))
                             .child(tab("tab-snz", "Snoozed", c.snoozed, View::Snoozed, view == View::Snoozed, cx))
@@ -885,6 +987,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
                         let open_id = m.id.clone();
                         let (m_arch, m_snz, m_trash, m_un, m_pin, m_mute) = (m.clone(), m.clone(), m.clone(), m.clone(), m.clone(), m.clone());
                         let drag_m = m.clone();
+                        let ctx_m = m.clone();
                         let pills = labels::labels(&m);
                         let dark = th.is_dark();
                         let has_att = !m.extra.attachments.is_empty();
@@ -923,6 +1026,11 @@ subs.push(cx.observe(&store, |this, store, cx| {
                                             .cursor_pointer()
                 .active(|d| d.opacity(0.7))
                                             .on_drag(DragRow(drag_m), |r, _, _, cx| cx.new(|_| Ghost(r.0.subject.clone())))
+                                            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                this.ctx_menu = Some((ctx_m.clone(), ev.position));
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }))
                                             .child(div().size(px(8.)).flex_none().rounded_full().when(m.unread, |d| d.bg(hsla(0.72, 0.8, 0.62, 1.))))
                                             .child(avatar::avatar(&m, 30., cx))
                                             .child(
@@ -1218,19 +1326,60 @@ subs.push(cx.observe(&store, |this, store, cx| {
                                 )
                             })
                             .when(!atts.is_empty(), |d| {
-                                let previews: Vec<String> = atts.iter().filter(|a| a.is_image() && !a.path.is_empty()).map(|a| a.path.clone()).collect();
-                                d.when(!previews.is_empty(), |d| {
-                                    d.child(div().flex().flex_wrap().gap_2().children(previews.into_iter().map(|p| img(std::path::PathBuf::from(p)).max_w(px(360.)).max_h(px(260.)).rounded_lg())))
-                                })
-                                .child(div().flex().flex_wrap().gap_2().children(atts.iter().enumerate().map(|(i, a)| {
+                                // attachment cards ("Attachment cards"): a real preview (image, or Explorer's own
+                                // thumbnail for PDFs / Office files) with the name under it; click = big preview
+                                d.child(div().flex().flex_wrap().gap_3().children(atts.iter().enumerate().map(|(i, a)| {
                                     let path = a.path.clone();
-                                    let label = format!("{}  ·  {}", a.name, util::size_label(a.size));
-                                    let aicon = if a.is_image() { "image" } else { "paperclip" };
-                                    Button::new(SharedString::from(format!("att-{i}"))).small().icon(ic(aicon)).label(label).tooltip(if path.is_empty() { "Too big to keep offline" } else { "Open the file" }).on_click(move |_, _, _| {
-                                        if !path.is_empty() {
-                                            util::open_path(std::path::Path::new(&path));
+                                    let preview = if a.path.is_empty() {
+                                        None
+                                    } else if a.is_image() {
+                                        Some(std::path::PathBuf::from(&a.path))
+                                    } else {
+                                        let t = crate::thumb::thumb_path(std::path::Path::new(&a.path));
+                                        if t.is_file() {
+                                            Some(t)
+                                        } else {
+                                            self.want_thumb(a.path.clone(), cx);
+                                            None
                                         }
-                                    })
+                                    };
+                                    let name = a.name.clone();
+                                    let size = util::size_label(a.size);
+                                    let aicon = if a.is_image() { "image" } else { "paperclip" };
+                                    let pv = preview.clone();
+                                    div()
+                                        .id(SharedString::from(format!("att-{i}")))
+                                        .w(px(196.))
+                                        .rounded_xl()
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(th.border)
+                                        .bg(th.secondary)
+                                        .cursor_pointer()
+                                        .hover(|d| d.border_color(th.muted_foreground.opacity(0.5)))
+                                        .active(|d| d.opacity(0.8))
+                                        .tooltip(tip("Click to preview"))
+                                        .child(match preview {
+                                            Some(p) => img(p).w_full().h(px(128.)).object_fit(ObjectFit::Cover).into_any_element(),
+                                            None => div().w_full().h(px(128.)).flex().items_center().justify_center().child(glyph(aicon, 34., th.muted_foreground)).into_any_element(),
+                                        })
+                                        .child(
+                                            div()
+                                                .px_3()
+                                                .py_2()
+                                                .flex()
+                                                .flex_col()
+                                                .child(div().text_sm().truncate().child(name.clone()))
+                                                .child(div().text_xs().text_color(th.muted_foreground).child(size)),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if path.is_empty() {
+                                                this.toast("Too big to keep offline", cx);
+                                            } else {
+                                                this.lightbox = Some((name.clone(), path.clone(), pv.clone()));
+                                                cx.notify();
+                                            }
+                                        }))
                                 })))
                             })
                             .when_some(code, |d, o| {
@@ -1248,7 +1397,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
                                         })),
                                 ))
                             })
-                            .child(div().text_sm().line_height(relative(1.6)).child(linkify("body-text", &body))),
+                            .child(rich_body(&body)),
                     ),
             )
             .into_any_element()
@@ -1379,6 +1528,140 @@ subs.push(cx.observe(&store, |this, store, cx| {
             )
             .with_animation("snz-in", glide(240), |el, t| el.opacity(t))
             .into_any_element()
+    }
+
+    /// Ask Windows for a thumbnail of an attachment once, off the UI thread.
+    fn want_thumb(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.thumbs_asked.insert(path.clone()) {
+            return;
+        }
+        let task = cx.background_executor().spawn(async move { crate::thumb::shell_thumbnail(std::path::Path::new(&path), 1024) });
+        cx.spawn(async move |this, cx| {
+            if task.await.is_some() {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+    }
+
+    /// "Attachment preview": the file large, over everything.
+    fn lightbox_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let th = cx.theme().clone();
+        let Some((name, path, preview)) = self.lightbox.clone() else { return div().into_any_element() };
+        div()
+            .id("lightbox")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(black().opacity(0.72))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_8()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.lightbox = None;
+                cx.notify();
+            }))
+            .child(match preview {
+                Some(p) => img(p).max_w(relative(0.9)).max_h(relative(0.78)).object_fit(ObjectFit::Contain).rounded_lg().into_any_element(),
+                None => div().p_8().rounded_xl().bg(th.secondary).child(glyph("paperclip", 48., th.muted_foreground)).into_any_element(),
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().text_sm().text_color(white()).child(name))
+                    .child(Button::new("lb-open").small().primary().icon(ic("external-link")).label("Open").on_click(move |_, _, _| util::open_path(std::path::Path::new(&path))))
+                    .child(Button::new("lb-close").small().ghost().icon(ic("x")).tooltip("Esc").on_click(cx.listener(|this, _, _, cx| {
+                        this.lightbox = None;
+                        cx.notify();
+                    }))),
+            )
+            .with_animation("lb-in", glide(220), |el, t| el.opacity(t))
+            .into_any_element()
+    }
+
+    /// The right-click menu on a row ("Row menu").
+    fn row_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let th = cx.theme().clone();
+        let Some((m, pos)) = self.ctx_menu.clone() else { return div().into_any_element() };
+        let tomorrow = util::snooze_presets(chrono::Local::now()).into_iter().find(|(l, _, _)| l.to_lowercase().contains("tomorrow")).map(|x| x.2);
+        let has_unsub = extras::unsub_plan(&m.extra) != UnsubPlan::None;
+        type Act = Box<dyn Fn(&mut MailView, &Message, &mut Window, &mut Context<MailView>)>;
+        let mut items: Vec<(&'static str, &'static str, Act)> = vec![
+            ("Open", "mail", Box::new(|t, m, w, cx| t.select_message(&m.id, w, cx))),
+            ("Reply", "reply", Box::new(|t, m, w, cx| t.open_compose(Some(m.clone()), w, cx))),
+            (if m.unread { "Mark as read" } else { "Mark as unread" }, "circle", Box::new(|t, m, _, cx| {
+                t.store.read(cx).engine.clone().mark_read(m, m.unread);
+                t.store.update(cx, |s, cx| s.reload(cx));
+            })),
+            ("Done", "check", Box::new(|t, m, _, cx| t.archive(m, cx))),
+            ("Snooze until tomorrow", "alarm-clock", Box::new(move |t, m, _, cx| {
+                if let Some(ts) = tomorrow {
+                    t.store.update(cx, |s, cx| s.snooze(m, ts, cx));
+                    t.toast("Snoozed until tomorrow", cx);
+                }
+            })),
+            (if m.pinned { "Unpin" } else { "Pin to top" }, if m.pinned { "pin-off" } else { "pin" }, Box::new(|t, m, _, cx| t.store.update(cx, |s, cx| s.pin(m, !m.pinned, cx)))),
+            (if m.muted { "Unmute thread" } else { "Mute thread" }, if m.muted { "bell" } else { "bell-off" }, Box::new(|t, m, _, cx| t.store.update(cx, |s, cx| s.mute(m, !m.muted, cx)))),
+            ("Copy sender address", "copy", Box::new(|t, m, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(m.from_addr.clone()));
+                t.toast("Address copied", cx);
+            })),
+        ];
+        if has_unsub {
+            items.push(("Unsubscribe", "ban", Box::new(|t, m, _, cx| t.do_unsubscribe(m, cx))));
+        }
+        items.push(("Move to trash", "trash", Box::new(|t, m, _, cx| t.trash(m, cx))));
+        let items: Vec<(&'static str, &'static str, std::rc::Rc<Act>)> = items.into_iter().map(|(a, b, c)| (a, b, std::rc::Rc::new(c))).collect();
+        deferred(
+            anchored().position(pos).snap_to_window_with_margin(px(8.)).child(
+                div()
+                    .id("row-menu")
+                    .occlude()
+                    .w(px(230.))
+                    .p_1()
+                    .rounded_xl()
+                    .bg(th.popover)
+                    .border_1()
+                    .border_color(th.border)
+                    .shadow_lg()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.ctx_menu = None;
+                        cx.notify();
+                    }))
+                    .children(items.into_iter().enumerate().map(|(i, (label, icon, act))| {
+                        let m = m.clone();
+                        let th = th.clone();
+                        let danger = label == "Move to trash";
+                        div()
+                            .id(SharedString::from(format!("rm-{i}")))
+                            .px_2()
+                            .py(px(6.))
+                            .rounded_lg()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(danger, |d| d.text_color(hsla(0.0, 0.75, 0.6, 1.)))
+                            .hover(|d| d.bg(th.list_active))
+                            .active(|d| d.opacity(0.7))
+                            .child(glyph(icon, 14., if danger { hsla(0.0, 0.75, 0.6, 1.) } else { th.muted_foreground }))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.ctx_menu = None;
+                                act(this, &m, window, cx);
+                                cx.notify();
+                            }))
+                    }))
+                    .with_animation("row-menu-in", glide(160), |el, t| el.opacity(t).mt(px(-4. * (1. - t)))),
+            ),
+        )
+        .into_any_element()
     }
 
     fn signature_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1730,7 +2013,16 @@ subs.push(cx.observe(&store, |this, store, cx| {
                                         this.store.update(cx, |s, cx| s.set_prefs(|p| p.desktop_mode = !p.desktop_mode, cx))
                                     }))
                                     .when(!prefs.desktop_mode, |d| {
-                                        d.child(div().pt_1().text_xs().text_color(th.muted_foreground).child("New codes and mail show as"))
+                                        d.child(div().pt_1().text_xs().text_color(th.muted_foreground).child("Notch in the top-right corner"))
+                                        .child(seg(
+                                            "notch",
+                                            vec![
+                                                ("Always there", !prefs.notch_autohide, |t, cx| t.store.update(cx, |s, cx| s.set_prefs(|p| p.notch_autohide = false, cx))),
+                                                ("Tucked away", prefs.notch_autohide, |t, cx| t.store.update(cx, |s, cx| s.set_prefs(|p| p.notch_autohide = true, cx))),
+                                            ],
+                                            cx,
+                                        ))
+                                        .child(div().pt_1().text_xs().text_color(th.muted_foreground).child("New codes and mail show as"))
                                         .child(seg(
                                             "alert",
                                             vec![
@@ -1825,6 +2117,8 @@ impl Render for MailView {
         let sig_modal = self.sig_edit.is_some().then(|| self.signature_modal(cx));
         let zones = (cx.has_active_drag() && !no_accounts && !self.reading && self.compose.is_none()).then(|| self.drop_zones(cx));
         let toast_act = self.toast_act;
+        let row_menu = self.ctx_menu.is_some().then(|| self.row_menu(cx));
+        let lightbox = self.lightbox.is_some().then(|| self.lightbox_view(cx));
         let connecting = self.store.read(cx).connecting;
         let intro_view: Option<AnyElement> = if connecting || self.splash.is_some() {
             let st = self.store.read(cx);
@@ -1902,6 +2196,8 @@ impl Render for MailView {
                     .child(img(util::grain_path()).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))
                     .when_some(zones, |d, z| d.child(z))
                     .when_some(intro_view, |d, v| d.child(v))
+                    .when_some(lightbox, |d, v| d.child(v))
+                    .when_some(row_menu, |d, v| d.child(v))
                     .when_some(menu, |d, m| d.child(m))
                     .when_some(modal, |d, m| d.child(m))
                     .when_some(sig_modal, |d, m| d.child(m))

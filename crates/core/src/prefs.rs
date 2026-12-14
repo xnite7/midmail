@@ -42,6 +42,9 @@ pub struct Prefs {
     pub alert_style: AlertStyle,
     #[serde(default)]
     pub theme: ThemePref,
+    /// floating notch tucks into the corner until the mouse touches it
+    #[serde(default)]
+    pub notch_autohide: bool,
     /// see-through window with the desktop blurred behind it
     #[serde(default = "yes")]
     pub glass: bool,
@@ -49,7 +52,7 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { desktop_mode: false, keep_expanded: false, desktop_on_top: false, alert_style: AlertStyle::Notch, theme: ThemePref::System, glass: true }
+        Self { desktop_mode: false, keep_expanded: false, desktop_on_top: false, alert_style: AlertStyle::Notch, theme: ThemePref::System, notch_autohide: false, glass: true }
     }
 }
 

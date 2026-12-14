@@ -210,10 +210,6 @@ pub fn cursor_in_corner() -> bool {
     false
 }
 
-/// The pink "M" alone, for inside the app (the pink tile is only for outside: taskbar, tray, installer).
-pub fn glyph_path() -> std::path::PathBuf {
-    brand_file("midmail-glyph.svg", include_bytes!("../assets/midmail-glyph.svg"))
-}
 
 /// Floating widget windows: no Windows shadow or border, so nothing outlines the
 /// see-through window (the faint "square" around the capsule / panel).
@@ -276,28 +272,72 @@ pub fn smooth_blur(window: &gpui_kit::Window) {
 #[cfg(not(windows))]
 pub fn smooth_blur(_window: &gpui_kit::Window) {}
 
-/// Clip a window to a rounded-corner rectangle (logical px, window-local); clicks outside
-/// fall through to the windows underneath. Only the bottom-left corner is rounded in practice:
-/// the shape is glued to the screen's top-right corner, so the other corners sit off-screen.
+
+/// The wordmark pre-rendered at 4x with proper anti-aliasing, so the small logo in the top bar
+/// is drawn by smooth image scaling instead of a hard-edged vector raster.
+pub fn wordmark_png(dark_ui: bool) -> std::path::PathBuf {
+    if dark_ui {
+        brand_file("midmail-wordmark@4x.png", include_bytes!("../assets/midmail-wordmark@4x.png"))
+    } else {
+        brand_file("midmail-wordmark-dark@4x.png", include_bytes!("../assets/midmail-wordmark-dark@4x.png"))
+    }
+}
+
+pub fn glyph_png() -> std::path::PathBuf {
+    brand_file("midmail-glyph@4x.png", include_bytes!("../assets/midmail-glyph@4x.png"))
+}
+
+/// Is Shift held right now (anywhere)? Used for the notch's Shift preview.
 #[cfg(windows)]
-pub fn set_window_region(window: &gpui_kit::Window, x: f32, y: f32, w: f32, h: f32, r: f32) {
+pub fn shift_held() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+    // SAFETY: plain key-state query
+    unsafe { (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn shift_held() -> bool {
+    false
+}
+
+/// Several shapes in one window region (each a rounded rect; `glued` ones round only the
+/// bottom-left corner because they sit in the screen's top-right corner).
+#[cfg(windows)]
+pub fn set_window_region_multi(window: &gpui_kit::Window, rects: &[(f32, f32, f32, f32, f32, bool)]) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
     let Ok(hh) = HasWindowHandle::window_handle(window) else { return };
     let RawWindowHandle::Win32(wh) = hh.as_raw() else { return };
     let hwnd = wh.hwnd.get() as windows_sys::Win32::Foundation::HWND;
     let s = window.scale_factor();
     let px = |v: f32| (v * s).round() as i32;
-    let d = px(r * 2.).max(1);
-    // SAFETY: our own window; SetWindowRgn takes ownership of the region
+    // SAFETY: our own window; SetWindowRgn takes ownership of the final region
     unsafe {
-        // extend past the top/right edges so only the bottom-left corner shows rounding
-        let rgn = CreateRoundRectRgn(px(x), px(y) - d, px(x + w) + d, px(y + h), d, d);
-        if !rgn.is_null() {
-            SetWindowRgn(hwnd, rgn, 1);
+        let mut acc: windows_sys::Win32::Graphics::Gdi::HRGN = std::ptr::null_mut();
+        for &(x, y, w, h, r, glued) in rects {
+            let d = px(r * 2.).max(1);
+            let rgn = if glued {
+                CreateRoundRectRgn(px(x), px(y) - d, px(x + w) + d, px(y + h), d, d)
+            } else {
+                CreateRoundRectRgn(px(x), px(y), px(x + w) + 1, px(y + h) + 1, d, d)
+            };
+            if rgn.is_null() {
+                continue;
+            }
+            if acc.is_null() {
+                acc = rgn;
+            } else {
+                CombineRgn(acc, acc, rgn, RGN_OR);
+                DeleteObject(rgn);
+            }
         }
+        if acc.is_null() {
+            // nothing visible: keep a 1px sliver so the window stays alive
+            acc = CreateRoundRectRgn(0, 0, 1, 1, 0, 0);
+        }
+        SetWindowRgn(hwnd, acc, 1);
     }
 }
 
 #[cfg(not(windows))]
-pub fn set_window_region(_window: &gpui_kit::Window, _x: f32, _y: f32, _w: f32, _h: f32, _r: f32) {}
+pub fn set_window_region_multi(_window: &gpui_kit::Window, _rects: &[(f32, f32, f32, f32, f32, bool)]) {}

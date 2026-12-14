@@ -27,6 +27,13 @@ const IDLE_SECS: u64 = 8;
 const PURPLE: (f32, f32, f32) = (0.72, 0.8, 0.62);
 
 /// the resting notch (WindyLand-style: flat top, rounded bottom, glued to the screen edge)
+/// window height for the island: room for the Shift preview card under the mail pill
+const ISLAND_H: f32 = COMPACT_H + PREVIEW_GAP + PREVIEW_H + 4.;
+const COMPACT_W: f32 = 330.;
+const COMPACT_H: f32 = 58.;
+const PREVIEW_W: f32 = 300.;
+const PREVIEW_H: f32 = 600.;
+const PREVIEW_GAP: f32 = 10.;
 const MINI_W: f32 = 128.;
 const MINI_H: f32 = 28.;
 /// distance from the screen's right edge, clear of a maximized window's – ▢ ✕
@@ -41,44 +48,70 @@ const SLIDE_W: f32 = 372.;
 /// the fast-copy shortcut shown under codes
 pub const HOTKEY: [&str; 3] = ["Ctrl", "Alt", "C"];
 
+/// What the island ("Notch") is showing. Names used in chat:
+/// Rest = "Notch", Hidden = "Tucked notch", Panel = "Notch panel",
+/// Alert = "Code alert", Compact = "Mail pill", Preview = "Shift preview".
 #[derive(Clone)]
 enum Island {
+    Hidden,
     Rest,
     Panel,
     Alert(Alert),
+    Compact(midmail_core::Message),
+    Preview(midmail_core::Message),
 }
 
-/// A size change in progress: from -> to, started at `start`.
+/// Critically-damped-ish springs (iOS-style): no fixed duration, it settles when it settles.
 #[derive(Clone, Copy)]
-struct Morph {
-    from: (f32, f32, f32),
-    to: (f32, f32, f32),
-    start: Instant,
-    dur: f32,
-    grow: bool,
+struct Spring {
+    x: [f32; 3],
+    v: [f32; 3],
+    to: [f32; 3],
+    from: [f32; 3],
+    /// stiffness and damping ratio (lower ratio = more bounce)
+    k: f32,
+    zeta: f32,
+    last: Instant,
 }
 
-impl Morph {
-    fn progress(&self) -> f32 {
-        (self.start.elapsed().as_secs_f32() / self.dur).clamp(0., 1.)
+impl Spring {
+    fn new(at: [f32; 3]) -> Self {
+        Self { x: at, v: [0.; 3], to: at, from: at, k: 320., zeta: 0.74, last: Instant::now() }
     }
-    fn eased(&self) -> f32 {
-        let t = self.progress();
-        if self.grow {
-            // spring-ish: quick out, tiny settle
-            let e = 1. - (1. - t).powi(4);
-            e + (t * std::f32::consts::PI).sin() * 0.035 * (1. - t)
-        } else {
-            t * t * (3. - 2. * t)
+    fn go(&mut self, to: [f32; 3], bouncy: bool) {
+        self.from = self.x;
+        self.to = to;
+        // opening: soft and a little bouncy (liquid); closing: firmer, no wobble
+        (self.k, self.zeta) = if bouncy { (300., 0.72) } else { (420., 0.95) };
+        self.last = Instant::now();
+    }
+    fn step(&mut self) {
+        let mut dt = self.last.elapsed().as_secs_f32().min(1. / 20.);
+        self.last = Instant::now();
+        let c = 2. * self.zeta * self.k.sqrt();
+        // a few sub-steps keep it stable at low frame rates
+        while dt > 0. {
+            let h = dt.min(1. / 240.);
+            for i in 0..3 {
+                let a = -self.k * (self.x[i] - self.to[i]) - c * self.v[i];
+                self.v[i] += a * h;
+                self.x[i] += self.v[i] * h;
+            }
+            dt -= h;
         }
     }
-    fn now(&self) -> (f32, f32, f32) {
-        let e = self.eased();
-        let l = |a: f32, b: f32| a + (b - a) * e;
-        (l(self.from.0, self.to.0), l(self.from.1, self.to.1), l(self.from.2, self.to.2))
+    fn settled(&self) -> bool {
+        (0..3).all(|i| (self.x[i] - self.to[i]).abs() < 0.3 && self.v[i].abs() < 2.)
     }
-    fn done(&self) -> bool {
-        self.progress() >= 1.
+    /// 0..1 how far along the current move is (by height, the most visible axis)
+    fn progress(&self) -> f32 {
+        let span = self.to[1] - self.from[1];
+        if span.abs() < 1. {
+            let wspan = self.to[0] - self.from[0];
+            if wspan.abs() < 1. { 1. } else { ((self.x[0] - self.from[0]) / wspan).clamp(0., 1.) }
+        } else {
+            ((self.x[1] - self.from[1]) / span).clamp(0., 1.)
+        }
     }
 }
 
@@ -107,7 +140,7 @@ impl Shape {
             Shape::Hidden => (1., 1.),
             // one window the island morphs inside; the window region follows the shape, so the
             // see-through rest never blocks clicks
-            Shape::Mini => (NOTCH_W, PANEL_H),
+            Shape::Mini => (NOTCH_W, ISLAND_H),
             Shape::Peek => (PEEK_W, PEEK_H),
             Shape::Panel => (PANEL_W, PANEL_H),
             Shape::Notch => (NOTCH_W, 178.),
@@ -202,8 +235,10 @@ pub struct WidgetView {
     /// fading out before the window closes
     leaving: bool,
     island: Island,
-    morph: Morph,
-    morph_pending: bool,
+    spring: Spring,
+    born_island: Instant,
+    /// the detached Shift-preview card: 0 hidden .. 1 shown
+    card: Spring,
     _subs: Vec<Subscription>,
     _ticker: Task<()>,
     _float: Option<Task<()>>,
@@ -239,7 +274,10 @@ impl WidgetView {
                     if let Some(a) = a {
                         this.copied_seq0 = store.read(cx).copied_seq;
                         this.born = Instant::now();
-                        this.set_island(Island::Alert(a));
+                        match a {
+                            Alert::Mail(m) => this.set_island(Island::Compact(m)),
+                            code => this.set_island(Island::Alert(code)),
+                        }
                     }
                 }
             } else if seq != this.seen_alert && prefs.desktop_mode && !this.shape.floating() {
@@ -289,7 +327,7 @@ impl WidgetView {
         // floating windows watch the cursor and fold away on their own
         let float = shape.floating().then(|| {
             cx.spawn_in(window, async move |this, cx| loop {
-                cx.background_executor().timer(Duration::from_millis(120)).await;
+                cx.background_executor().timer(Duration::from_millis(45)).await;
                 let ok = this.update_in(cx, |this, window, cx| this.float_tick(window, cx)).is_ok();
                 if !ok {
                     break;
@@ -311,8 +349,13 @@ impl WidgetView {
             away_since: None,
             leaving: false,
             island: Island::Rest,
-            morph_pending: false,
-            morph: Morph { from: (MINI_W, 0., 12.), to: (MINI_W, MINI_H, 12.), start: Instant::now(), dur: 0.32, grow: true },
+            spring: {
+                let mut sp = Spring::new([MINI_W, 0., 12.]);
+                sp.go([MINI_W, MINI_H, 12.], true);
+                sp
+            },
+            card: Spring::new([0.; 3]),
+            born_island: Instant::now(),
             _subs: subs,
             _ticker: ticker,
             _float: float,
@@ -353,24 +396,27 @@ impl WidgetView {
         self.store.read(cx).copied_seq > self.copied_seq0
     }
 
-    fn island_size(&self, i: &Island, _cx: &App) -> (f32, f32, f32) {
+    fn island_size(&self, i: &Island) -> [f32; 3] {
         match i {
-            Island::Rest => (MINI_W, MINI_H, 12.),
-            Island::Panel => (PANEL_W, PANEL_H, NOTCH_R),
-            Island::Alert(a) => {
-                let code = matches!(a, Alert::Code(_));
-                (NOTCH_W, if code { 174. } else { 104. }, NOTCH_R)
-            }
+            Island::Hidden => [MINI_W * 0.5, 0., 8.],
+            Island::Rest => [MINI_W, MINI_H, 12.],
+            Island::Panel => [PANEL_W, PANEL_H, NOTCH_R],
+            Island::Alert(a) => [NOTCH_W, if matches!(a, Alert::Code(_)) { 174. } else { 104. }, NOTCH_R],
+            Island::Compact(_) | Island::Preview(_) => [COMPACT_W, COMPACT_H, 20.],
         }
     }
 
+    fn resting(&self, cx: &App) -> Island {
+        if self.store.read(cx).prefs.notch_autohide { Island::Hidden } else { Island::Rest }
+    }
+
     fn set_island(&mut self, to: Island) {
-        let from = self.morph.now();
-        let grow = !matches!(to, Island::Rest);
-        // sizes are filled in by the next render (needs cx); store target for now
+        let bouncy = !matches!(to, Island::Rest | Island::Hidden);
+        let size = self.island_size(&to);
+        self.card.go([if matches!(to, Island::Preview(_)) { 1. } else { 0. }, 0., 0.], true);
         self.island = to;
-        self.morph = Morph { from, to: from, start: Instant::now(), dur: if grow { 0.42 } else { 0.30 }, grow };
-        self.morph_pending = true;
+        self.born_island = Instant::now();
+        self.spring.go(size, bouncy);
         self.away_since = None;
     }
 
@@ -378,9 +424,19 @@ impl WidgetView {
         let age = self.born.elapsed();
         if self.shape == Shape::Mini {
             let hovered = window.is_window_hovered();
-            match &self.island {
+            let corner = util::cursor_in_corner();
+            let shift = util::shift_held();
+            let since_move = self.spring.last.elapsed();
+            let _ = since_move;
+            match self.island.clone() {
+                Island::Hidden => {
+                    // tucked away: only the very corner wakes it
+                    if corner {
+                        self.set_island(Island::Panel);
+                    }
+                }
                 Island::Rest => {
-                    if hovered {
+                    if hovered || corner {
                         if self.away_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(90) {
                             self.set_island(Island::Panel);
                         }
@@ -389,22 +445,41 @@ impl WidgetView {
                     }
                 }
                 Island::Panel => {
-                    if hovered || self.morph.start.elapsed() < Duration::from_millis(500) {
+                    if hovered || corner || self.born_island.elapsed() < Duration::from_millis(500) {
                         self.away_since = None;
                     } else if self.away_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(320) {
-                        self.set_island(Island::Rest);
+                        let r = self.resting(cx);
+                        self.set_island(r);
                     }
                 }
                 Island::Alert(a) => {
                     let is_code = matches!(a, Alert::Code(_));
                     if self.was_copied(cx) {
                         if self.away_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(1400) {
-                            self.set_island(Island::Rest);
+                            let r = self.resting(cx);
+                            self.set_island(r);
                         }
                     } else if hovered {
                         self.born = Instant::now() - Duration::from_secs(2);
                     } else if age > Duration::from_secs(if is_code { 14 } else { 8 }) {
-                        self.set_island(Island::Rest);
+                        let r = self.resting(cx);
+                        self.set_island(r);
+                    }
+                }
+                Island::Compact(m) => {
+                    if shift {
+                        self.set_island(Island::Preview(m));
+                    } else if hovered {
+                        self.born = Instant::now() - Duration::from_secs(2);
+                    } else if age > Duration::from_secs(8) {
+                        let r = self.resting(cx);
+                        self.set_island(r);
+                    }
+                }
+                Island::Preview(m) => {
+                    if !shift {
+                        self.born = Instant::now() - Duration::from_secs(3);
+                        self.set_island(Island::Compact(m));
                     }
                 }
             }
@@ -795,34 +870,42 @@ impl WidgetView {
 impl WidgetView {
     // ---------------- floating: the island ----------------
     fn island_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.morph_pending {
-            self.morph_pending = false;
-            let target = self.island_size(&self.island.clone(), cx);
-            self.morph.to = target;
-        }
-        let (w, h, r) = self.morph.now();
-        let grow = self.morph.grow;
-        let e = self.morph.eased();
-        if !self.morph.done() {
+        self.spring.step();
+        self.card.step();
+        let [w, h, r] = self.spring.x;
+        let (w, h, r) = (w.max(0.), h.max(0.), r.max(0.));
+        let p = self.spring.progress();
+        let opening = !matches!(self.island, Island::Rest | Island::Hidden);
+        let card = self.card.x[0].clamp(0., 1.2);
+        if !self.spring.settled() || !self.card.settled() {
             window.request_animation_frame();
         }
-        // clicks outside the black shape go to whatever is underneath
-        util::set_window_region(window, NOTCH_W - w, 0., w, h + 1., r);
+        // clicks outside the black shapes reach whatever is underneath
+        let mut rects = vec![(NOTCH_W - w, 0., w, h + 1., r, true)];
+        if card > 0.02 {
+            let ch = PREVIEW_H * card.min(1.);
+            rects.push((NOTCH_W - PREVIEW_W, COMPACT_H + PREVIEW_GAP, PREVIEW_W, ch, 22., false));
+        }
+        util::set_window_region_multi(window, &rects);
 
+        // content fades in only once the shape has mostly arrived (no clipped, half-drawn text)
+        let reveal = if opening { smooth((p - 0.55) / 0.4) } else { 0. };
         let content: AnyElement = match self.island.clone() {
+            Island::Hidden => div().into_any_element(),
             Island::Rest => {
-                let o = if grow { smooth((e - 0.4) / 0.6) } else { smooth((e - 0.6) / 0.4) };
+                let o = smooth((p - 0.5) / 0.5);
                 self.mini_content(cx).opacity(o).into_any_element()
             }
-            Island::Panel => {
-                let o = if grow { smooth((e - 0.45) / 0.55) } else { 0. };
-                div().absolute().top_0().right_0().w(px(PANEL_W)).h(px(PANEL_H)).opacity(o).mt(px(8. * (1. - o))).child(self.panel(cx)).into_any_element()
-            }
-            Island::Alert(_) => {
-                let o = if grow { smooth((e - 0.35) / 0.65) } else { 0. };
-                div().absolute().top_0().right_0().w(px(NOTCH_W)).h(px(PANEL_H)).opacity(o).child(self.alert_view(true, cx)).into_any_element()
-            }
+            Island::Panel => div().absolute().top_0().right_0().w(px(PANEL_W)).h(px(PANEL_H)).opacity(reveal).mt(px(10. * (1. - reveal))).child(self.panel(cx)).into_any_element(),
+            Island::Alert(_) => div().absolute().top_0().right_0().w(px(NOTCH_W)).h(px(PANEL_H)).opacity(reveal).child(self.alert_view(true, cx)).into_any_element(),
+            Island::Compact(m) | Island::Preview(m) => self.mail_pill(&m, cx).opacity(reveal.max(if matches!(self.island, Island::Preview(_)) { 1. } else { 0. })).into_any_element(),
         };
+        let preview = match &self.island {
+            Island::Preview(m) => Some(m.clone()),
+            _ => None,
+        };
+        // soft top highlight + hairline edge: the "liquid glass" sheen on black
+        let sheen = linear_gradient(180., linear_color_stop(hsla(0., 0., 1., 0.07), 0.), linear_color_stop(hsla(0., 0., 1., 0.0), 0.35));
         div()
             .id("w-island")
             .size_full()
@@ -837,8 +920,135 @@ impl WidgetView {
                     .rounded_bl(px(r))
                     .overflow_hidden()
                     .bg(ink())
+                    .child(div().absolute().inset_0().bg(sheen))
                     .child(content),
             )
+            .when(card > 0.02, |d| {
+                let m = preview.clone();
+                let c = card.min(1.);
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(COMPACT_H + PREVIEW_GAP - 14. * (1. - c)))
+                        .right_0()
+                        .w(px(PREVIEW_W))
+                        .h(px(PREVIEW_H * c))
+                        .rounded(px(22.))
+                        .overflow_hidden()
+                        .bg(ink())
+                        .border_1()
+                        .border_color(hsla(0., 0., 1., 0.08))
+                        .opacity(smooth(c / 0.5))
+                        .when_some(m, |d, m| d.child(self.preview_card(&m, cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// "Mail pill": sender icon where the M sits, the subject scrolling, the Shift hint under it.
+    fn mail_pill(&mut self, m: &midmail_core::Message, cx: &mut Context<Self>) -> Stateful<Div> {
+        let subject = m.subject.clone();
+        let sender = m.sender_display().to_string();
+        let avail = COMPACT_W - 80.;
+        let est = subject.chars().count() as f32 * 7.2;
+        let overflow = (est - avail).max(0.);
+        let id = m.id.clone();
+        let open = self.open_main.clone();
+        div()
+            .id("w-pill")
+            .absolute()
+            .top_0()
+            .right_0()
+            .w(px(COMPACT_W))
+            .h(px(COMPACT_H))
+            .pl_4()
+            .pr_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                open(Some(id.clone()), cx);
+                let r = this.resting(cx);
+                this.set_island(r);
+                cx.notify();
+            }))
+            .child(avatar::avatar(m, 30., cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg())
+                            .child({
+                                let inner = div().flex().child(subject.clone());
+                                if overflow > 0. {
+                                    // marquee: hold, glide to the end, hold, back
+                                    inner
+                                        .with_animation("pill-marquee", Animation::new(Duration::from_millis(((overflow / 28.) * 1000.) as u64 + 3200)).repeat(), move |el, t| {
+                                            let k = if t < 0.2 { 0. } else if t < 0.8 { smooth((t - 0.2) / 0.6) } else { 1. };
+                                            el.ml(px(-overflow * k))
+                                        })
+                                        .into_any_element()
+                                } else {
+                                    inner.into_any_element()
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(dim())
+                            .child(div().truncate().max_w(px(120.)).child(sender))
+                            .child("·")
+                            .child("hold")
+                            .child(div().px(px(5.)).rounded(px(4.)).bg(hsla(0., 0., 1., 0.12)).text_color(fg()).child("Shift"))
+                            .child("for more"),
+                    ),
+            )
+    }
+
+    /// "Shift preview": the mail on a tall detached card under the pill.
+    fn preview_card(&mut self, m: &midmail_core::Message, cx: &mut Context<Self>) -> AnyElement {
+        let body = if m.body.trim().is_empty() { m.snippet.clone() } else { midmail_core::html::plain(&midmail_core::html::readable(&m.body)) };
+        let body: String = body.chars().take(2400).collect();
+        div()
+            .size_full()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .text_color(fg())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(avatar::avatar(m, 32., cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(m.sender_display().to_string()))
+                            .child(div().text_xs().text_color(dim()).child(util::short_time(m.date))),
+                    ),
+            )
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).line_height(relative(1.25)).child(m.subject.clone()))
+            .child(div().h(px(1.)).bg(hsla(0., 0., 1., 0.08)))
+            .child(div().flex_1().min_h_0().overflow_hidden().text_sm().line_height(relative(1.6)).text_color(hsla(0., 0., 1., 0.82)).child(body))
+            .child(div().text_xs().text_color(dim()).child("Let go of Shift to close · click the pill to open"))
             .into_any_element()
     }
 
@@ -862,7 +1072,7 @@ impl WidgetView {
                 this.set_island(Island::Panel);
                 cx.notify();
             }))
-            .child(img(util::glyph_path()).w(px(16.)).h(px(12.)).flex_none())
+            .child(img(util::glyph_png()).w(px(16.)).h(px(12.)).flex_none())
             .child(div().flex_1())
             .when(has_code, |d| d.child(lucide("key-round", 12., pink())))
             .when(unread > 0, |d| {
@@ -1183,7 +1393,8 @@ impl WidgetView {
                     open(Some(id.clone()), cx);
                 }
                 if this.shape == Shape::Mini {
-                    this.set_island(Island::Rest);
+                    let r = this.resting(cx);
+                    this.set_island(r);
                     cx.notify();
                 } else {
                     this.leave(cx);

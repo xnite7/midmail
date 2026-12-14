@@ -4,6 +4,7 @@
 mod avatar;
 mod intro;
 mod smooth;
+mod thumb;
 mod store;
 mod ui_main;
 mod ui_widget;
