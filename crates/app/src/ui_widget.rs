@@ -26,12 +26,17 @@ const TOAST_SECS: u64 = 6;
 const IDLE_SECS: u64 = 8;
 const PURPLE: (f32, f32, f32) = (0.72, 0.8, 0.62);
 
+/// the resting notch (WindyLand-style: flat top, rounded bottom, glued to the screen edge)
+const MINI_W: f32 = 132.;
+const MINI_H: f32 = 30.;
+/// distance from the screen's right edge, clear of a maximized window's – ▢ ✕
+pub const NOTCH_RIGHT: f32 = 156.;
+const NOTCH_R: f32 = 24.;
 const PEEK_W: f32 = 184.;
 const PEEK_H: f32 = 44.;
 const PANEL_W: f32 = 372.;
 const PANEL_H: f32 = 520.;
 const NOTCH_W: f32 = 420.;
-const FILLET: f32 = 18.;
 const SLIDE_W: f32 = 372.;
 /// the fast-copy shortcut shown under codes
 pub const HOTKEY: [&str; 3] = ["Ctrl", "Alt", "C"];
@@ -44,6 +49,8 @@ pub enum Shape {
     Card,
     // floating mode (invisible until the top-right corner is touched)
     Hidden,
+    /// always-there notch at the top edge
+    Mini,
     Peek,
     Panel,
     Notch,
@@ -57,22 +64,23 @@ impl Shape {
             Shape::Toast => (380., 92.),
             Shape::Card => (CARD_W, CARD_H),
             Shape::Hidden => (1., 1.),
+            Shape::Mini => (MINI_W, MINI_H),
             Shape::Peek => (PEEK_W, PEEK_H),
             Shape::Panel => (PANEL_W, PANEL_H),
-            Shape::Notch => (NOTCH_W + FILLET, 178. + FILLET),
+            Shape::Notch => (NOTCH_W, 178.),
             Shape::Slide => (SLIDE_W + 28., 196.),
         }
     }
 
     pub fn floating(self) -> bool {
-        matches!(self, Shape::Hidden | Shape::Peek | Shape::Panel | Shape::Notch | Shape::Slide)
+        matches!(self, Shape::Hidden | Shape::Mini | Shape::Peek | Shape::Panel | Shape::Notch | Shape::Slide)
     }
 
     /// Floating shapes: distance of the window's top-right corner from the screen's top-right corner.
     /// Peek/Panel sit below the title-bar strip so they never cover a maximized window's ✕.
     pub fn inset(self) -> (f32, f32) {
         match self {
-            Shape::Notch => (0., 0.),
+            Shape::Mini | Shape::Panel | Shape::Notch => (NOTCH_RIGHT, 0.),
             Shape::Slide => (0., 40.),
             _ => (10., 40.),
         }
@@ -81,7 +89,7 @@ impl Shape {
 
 // floating palette (midnite: ink + pink)
 fn ink() -> Hsla {
-    hsla(0.78, 0.12, 0.04, 0.96)
+    black()
 }
 fn pink() -> Hsla {
     hsla(0.903, 1.0, 0.716, 1.)
@@ -171,7 +179,7 @@ impl WidgetView {
                 // mode / pin / keep-open changed: reopen with the right window flags
                 this.opened_with = prefs;
                 let target = if !prefs.desktop_mode {
-                    Shape::Hidden
+                    Shape::Mini
                 } else if this.shape.floating() || (this.shape == Shape::Pill && prefs.keep_expanded) {
                     if prefs.keep_expanded { Shape::Card } else { Shape::Pill }
                 } else {
@@ -273,8 +281,11 @@ impl WidgetView {
         self.leaving = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(230)).await;
-            let _ = this.update(cx, |this, cx| this.swap_to(Shape::Hidden, false, cx));
+            cx.background_executor().timer(Duration::from_millis(260)).await;
+            let _ = this.update(cx, |this, cx| {
+                let rest = if this.store.read(cx).prefs.desktop_mode { Shape::Hidden } else { Shape::Mini };
+                this.swap_to(rest, false, cx)
+            });
         })
         .detach();
     }
@@ -287,9 +298,19 @@ impl WidgetView {
         let age = self.born.elapsed();
         let here = window.is_window_hovered() || util::cursor_in_corner();
         match self.shape {
+            Shape::Mini => {
+                if window.is_window_hovered() {
+                    if self.away_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(110) {
+                        self.swap_to(Shape::Panel, false, cx);
+                    }
+                } else {
+                    self.away_since = None;
+                }
+                return;
+            }
             Shape::Peek | Shape::Panel => {
-                let grace = Duration::from_millis(if self.shape == Shape::Peek { 650 } else { 800 });
-                if here || age < Duration::from_millis(900) {
+                let grace = Duration::from_millis(if self.shape == Shape::Peek { 650 } else { 380 });
+                if here || age < Duration::from_millis(500) {
                     self.away_since = None;
                 } else if self.away_since.get_or_insert_with(Instant::now).elapsed() > grace {
                     self.leave(cx);
@@ -657,6 +678,42 @@ impl WidgetView {
 
 
 impl WidgetView {
+    // ---------------- floating: resting notch ----------------
+    /// Black tab glued to the top edge: the M, a pink dot and the count. Hover opens it.
+    fn mini(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let st = self.store.read(cx);
+        let unread = st.unread_total;
+        let has_code = !st.otps.is_empty();
+        div()
+            .id("w-mini")
+            .size_full()
+            .flex()
+            .justify_end()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.swap_to(Shape::Panel, false, cx)))
+            .child(
+                div()
+                    .w(px(MINI_W))
+                    .rounded_bl(px(14.))
+                    .rounded_br(px(14.))
+                    .bg(ink())
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(img(util::glyph_path()).w(px(16.)).h(px(12.)).flex_none())
+                    .child(div().flex_1())
+                    .when(has_code, |d| d.child(lucide("key-round", 12., pink())))
+                    .when(unread > 0, |d| {
+                        d.child(div().size(px(6.)).rounded_full().bg(pink()).with_animation("mini-dot", Animation::new(Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.4, 1.0)), |el, o| el.opacity(o)))
+                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg()).child(unread.to_string()))
+                    })
+                    // drops out of the screen edge
+                    .with_animation("mini-in", Animation::new(Duration::from_millis(320)), |el, t| el.h(px(MINI_H * out_quint(t))).opacity(smooth(t / 0.4))),
+            )
+            .into_any_element()
+    }
+
     // ---------------- floating: Peek ----------------
     /// Touch the top-right corner: a dark capsule grows out of it with the unread count.
     fn peek(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -725,6 +782,7 @@ impl WidgetView {
         let copied = self.was_copied(cx);
         let open = self.open_main.clone();
         let open_rows = self.open_main.clone();
+        let leaving = self.leaving;
 
         let rows: Vec<AnyElement> = recent
             .into_iter()
@@ -852,18 +910,17 @@ impl WidgetView {
                     .relative()
                     .overflow_hidden()
                     .bg(ink())
-                    .border_1()
-                    .border_color(hsla(0., 0., 1., 0.08))
-                    .child(img(util::grain_path()).absolute().inset_0().size_full().object_fit(ObjectFit::Cover).opacity(0.45))
-                    .child(body.with_animation("panel-body", Animation::new(Duration::from_millis(560)), |el, t| {
-                        let p = out_quint(phase(t, 0.45, 1.));
-                        el.opacity(p).mt(px(8. * (1. - p)))
+                    .child(body.with_animation(if leaving { "panel-body-out" } else { "panel-body" }, Animation::new(Duration::from_millis(if leaving { 160 } else { 520 })), move |el, t| {
+                        let p = if leaving { 1. - t } else { out_quint(phase(t, 0.4, 1.)) };
+                        el.opacity(p).mt(px(6. * (1. - p)))
                     }))
-                    .with_animation("panel-in", Animation::new(Duration::from_millis(560)), |el, t| {
-                        let e = out_quint(t);
-                        el.w(px(PEEK_W + (PANEL_W - PEEK_W) * e))
-                            .h(px(PEEK_H + (PANEL_H - PEEK_H) * e))
-                            .rounded(px(PEEK_H / 2. + (22. - PEEK_H / 2.) * e))
+                    // grows out of the notch; folds back into it on the way out
+                    .with_animation(if leaving { "panel-out" } else { "panel-in" }, Animation::new(Duration::from_millis(if leaving { 250 } else { 460 })), move |el, t| {
+                        let e = if leaving { 1. - out_quint(t) } else { out_quint(t) };
+                        el.w(px(MINI_W + (PANEL_W - MINI_W) * e))
+                            .h(px(MINI_H + (PANEL_H - MINI_H) * e))
+                            .rounded_bl(px(14. + (NOTCH_R - 14.) * e))
+                            .rounded_br(px(14. + (NOTCH_R - 14.) * e))
                     }),
             )
             .into_any_element()
@@ -913,6 +970,7 @@ impl WidgetView {
         let (txt, sub, cap) = if notch { (fg(), dim(), hsla(0., 0., 1., 0.12)) } else { (hsla(0.78, 0.3, 0.12, 1.), hsla(0.78, 0.1, 0.42, 1.), hsla(0.78, 0.3, 0.2, 0.08)) };
         let copy_btn = self.copy_button("al-copy", copied, notch, cx).into_any_element();
         let open = self.open_main.clone();
+        let leaving = self.leaving;
 
         let text_col = move |t: f32| {
             let p1 = out_quint(phase(t, 0.28, 0.55));
@@ -1001,26 +1059,22 @@ impl WidgetView {
                     div()
                         .absolute()
                         .inset_0()
-                        .with_animation("notch-in", Animation::new(Duration::from_millis(1300)), move |el, t| {
-                            let e = out_quint(phase(t, 0., 0.42));
-                            let (bw, bh) = (w * e, h * (0.25 + 0.75 * e));
+                        .with_animation(if leaving { "notch-out" } else { "notch-in" }, Animation::new(Duration::from_millis(if leaving { 250 } else { 1300 })), move |el, t| {
+                            let e = if leaving { 1. - out_quint(t) } else { out_quint(phase(t, 0., 0.35)) };
+                            let (bw, bh) = (MINI_W + (w - MINI_W) * e, MINI_H + (h - MINI_H) * e);
                             el.child(
-                                // the black body, anchored in the screen corner
                                 div()
                                     .absolute()
                                     .top_0()
                                     .right_0()
                                     .w(px(bw))
                                     .h(px(bh))
-                                    .rounded_bl(px(30. * e.max(0.3)))
+                                    .rounded_bl(px(14. + (NOTCH_R - 14.) * e))
+                                    .rounded_br(px(14. + (NOTCH_R - 14.) * e))
                                     .overflow_hidden()
                                     .bg(black())
-                                    .child(img(util::grain_path()).absolute().inset_0().size_full().object_fit(ObjectFit::Cover).opacity(0.45))
-                                    .child(content(t)),
+                                    .child(div().size_full().opacity(if leaving { e } else { 1. }).child(content(if leaving { 1. } else { t }))),
                             )
-                            // concave joins so it reads as the screen edge bending, not a box
-                            .child(svg().path("brand/fillet.svg").absolute().top_0().right(px(bw - 0.5)).size(px(FILLET * e)).text_color(black()))
-                            .child(svg().path("brand/fillet.svg").absolute().top(px(bh - 0.5)).right_0().size(px(FILLET * e)).text_color(black()))
                         }),
                 )
                 .child(clickable)
@@ -1064,11 +1118,12 @@ impl Render for WidgetView {
             Shape::Toast => self.toast(cx),
             Shape::Card => self.card(cx),
             Shape::Hidden => div().into_any_element(),
+            Shape::Mini => self.mini(cx),
             Shape::Peek => self.peek(cx),
             Shape::Panel => self.panel(cx),
             Shape::Notch | Shape::Slide => self.alert_view(self.shape == Shape::Notch, cx),
         };
-        if self.leaving {
+        if self.leaving && self.shape != Shape::Panel && self.shape != Shape::Notch {
             let up = if self.shape == Shape::Slide { 0. } else { -10. };
             let right = if self.shape == Shape::Slide { 40. } else { 0. };
             return div()

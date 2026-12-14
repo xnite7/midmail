@@ -24,6 +24,8 @@ use crate::util;
 
 /// no centred column any more: the list uses the whole window
 const ACCT_W: f32 = 170.;
+/// width / height of the midmail wordmark
+const WORDMARK_RATIO: f32 = 2.75;
 const DATE_W: f32 = 84.;
 const COLUMN_W: f32 = 100_000.0;
 
@@ -710,7 +712,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
                     .pr(px(120.))
                     .h(px(60.))
                     .when(!bare, |d| {
-                        d.child(img(util::glyph_path()).w(px(22.)).h(px(16.)).flex_none().mr_2())
+                        d.child(img(if cx.theme().is_dark() { util::wordmark_light_path() } else { util::wordmark_path() }).h(px(18.)).w(px(18. * WORDMARK_RATIO)).flex_none().mr_3())
                             .child(tab("tab-imp", "Important", c.important_unread, View::Important, view == View::Important, cx))
                             .child(tab("tab-oth", "Other", c.other_unread, View::Other, view == View::Other, cx))
                             .child(tab("tab-snz", "Snoozed", c.snoozed, View::Snoozed, view == View::Snoozed, cx))
@@ -1884,7 +1886,6 @@ impl Render for MailView {
                     } else {
                         linear_gradient(135., linear_color_stop(hsla(0.72, 0.85, 0.90, alpha), 0.), linear_color_stop(hsla(0.56, 0.85, 0.91, alpha), 1.))
                     })
-                    .child(img(if dark { util::wordmark_light_path() } else { util::wordmark_path() }).absolute().right(px(32.)).bottom(px(26.)).w(px(190.)).opacity(0.10))
                     .child(
                         div()
                             .size_full()

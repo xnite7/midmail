@@ -73,7 +73,8 @@ fn open_main(store: &Entity<Store>, wins: &Rc<RefCell<Windows>>, select: Option<
 fn open_widget(store: &Entity<Store>, wins: &Rc<RefCell<Windows>>, cx: &mut App) {
     let p = store.read(cx).prefs;
     if !p.desktop_mode {
-        // floating: nothing on screen until the corner is touched or something arrives
+        // floating: the small black notch at the top edge
+        open_widget_at(store, wins, Shape::Mini, None, None, cx);
         return;
     }
     let shape = if p.keep_expanded { Shape::Card } else { Shape::Pill };
@@ -268,10 +269,11 @@ fn setup_floating(store: &Entity<Store>, wins: &Rc<RefCell<Windows>>, cx: &mut A
             }
             let floating = cx.update(|cx| !store.read(cx).prefs.desktop_mode);
             let idle = wins.borrow().widget_shape.is_none();
-            if floating && idle && ui_widget_corner() {
+            // floating mode always shows the resting notch (e.g. after switching modes)
+            if floating && idle {
                 dwell += 1;
-                if dwell == 3 {
-                    let _ = cx.update(|cx| swap_widget(&store, &wins, Shape::Peek, cx));
+                if dwell == 2 {
+                    let _ = cx.update(|cx| swap_widget(&store, &wins, Shape::Mini, cx));
                 }
             } else {
                 dwell = 0;
@@ -281,9 +283,6 @@ fn setup_floating(store: &Entity<Store>, wins: &Rc<RefCell<Windows>>, cx: &mut A
     .detach();
 }
 
-fn ui_widget_corner() -> bool {
-    util::cursor_in_corner()
-}
 
 /// Start the new build and quit this one.
 pub fn restart(show_window: bool, cx: &mut App) {
@@ -479,7 +478,7 @@ fn main() {
         }
         // MIDMAIL_WIDGET=peek|panel|notch|slide opens a floating shape right away (for screenshots)
         if let Ok(v) = std::env::var("MIDMAIL_WIDGET") {
-            let shape = match v.as_str() { "panel" => Shape::Panel, "notch" => Shape::Notch, "slide" => Shape::Slide, _ => Shape::Peek };
+            let shape = match v.as_str() { "mini" => Shape::Mini, "panel" => Shape::Panel, "notch" => Shape::Notch, "slide" => Shape::Slide, _ => Shape::Peek };
             store.update(cx, |s, _| {
                 if s.last_alert.is_none() {
                     s.last_alert = s.otps.first().cloned().map(store::Alert::Code).or_else(|| s.recent.first().cloned().map(store::Alert::Mail));
