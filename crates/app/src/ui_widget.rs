@@ -27,10 +27,10 @@ const IDLE_SECS: u64 = 8;
 const PURPLE: (f32, f32, f32) = (0.72, 0.8, 0.62);
 
 /// the resting notch (WindyLand-style: flat top, rounded bottom, glued to the screen edge)
-const MINI_W: f32 = 132.;
-const MINI_H: f32 = 30.;
+const MINI_W: f32 = 128.;
+const MINI_H: f32 = 28.;
 /// distance from the screen's right edge, clear of a maximized window's – ▢ ✕
-pub const NOTCH_RIGHT: f32 = 156.;
+pub const NOTCH_RIGHT: f32 = 0.;
 const NOTCH_R: f32 = 24.;
 const PEEK_W: f32 = 184.;
 const PEEK_H: f32 = 44.;
@@ -40,6 +40,47 @@ const NOTCH_W: f32 = 420.;
 const SLIDE_W: f32 = 372.;
 /// the fast-copy shortcut shown under codes
 pub const HOTKEY: [&str; 3] = ["Ctrl", "Alt", "C"];
+
+#[derive(Clone)]
+enum Island {
+    Rest,
+    Panel,
+    Alert(Alert),
+}
+
+/// A size change in progress: from -> to, started at `start`.
+#[derive(Clone, Copy)]
+struct Morph {
+    from: (f32, f32, f32),
+    to: (f32, f32, f32),
+    start: Instant,
+    dur: f32,
+    grow: bool,
+}
+
+impl Morph {
+    fn progress(&self) -> f32 {
+        (self.start.elapsed().as_secs_f32() / self.dur).clamp(0., 1.)
+    }
+    fn eased(&self) -> f32 {
+        let t = self.progress();
+        if self.grow {
+            // spring-ish: quick out, tiny settle
+            let e = 1. - (1. - t).powi(4);
+            e + (t * std::f32::consts::PI).sin() * 0.035 * (1. - t)
+        } else {
+            t * t * (3. - 2. * t)
+        }
+    }
+    fn now(&self) -> (f32, f32, f32) {
+        let e = self.eased();
+        let l = |a: f32, b: f32| a + (b - a) * e;
+        (l(self.from.0, self.to.0), l(self.from.1, self.to.1), l(self.from.2, self.to.2))
+    }
+    fn done(&self) -> bool {
+        self.progress() >= 1.
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shape {
@@ -64,7 +105,9 @@ impl Shape {
             Shape::Toast => (380., 92.),
             Shape::Card => (CARD_W, CARD_H),
             Shape::Hidden => (1., 1.),
-            Shape::Mini => (MINI_W, MINI_H),
+            // one window the island morphs inside; the window region follows the shape, so the
+            // see-through rest never blocks clicks
+            Shape::Mini => (NOTCH_W, PANEL_H),
             Shape::Peek => (PEEK_W, PEEK_H),
             Shape::Panel => (PANEL_W, PANEL_H),
             Shape::Notch => (NOTCH_W, 178.),
@@ -158,6 +201,9 @@ pub struct WidgetView {
     away_since: Option<Instant>,
     /// fading out before the window closes
     leaving: bool,
+    island: Island,
+    morph: Morph,
+    morph_pending: bool,
     _subs: Vec<Subscription>,
     _ticker: Task<()>,
     _float: Option<Task<()>>,
@@ -186,6 +232,16 @@ impl WidgetView {
                     this.shape
                 };
                 this.swap_to(target, true, cx);
+            } else if seq != this.seen_alert && this.shape == Shape::Mini && prefs.alert_style == midmail_core::prefs::AlertStyle::Notch {
+                this.seen_alert = seq;
+                if !matches!(this.island, Island::Panel) {
+                    let a = store.read(cx).last_alert.clone();
+                    if let Some(a) = a {
+                        this.copied_seq0 = store.read(cx).copied_seq;
+                        this.born = Instant::now();
+                        this.set_island(Island::Alert(a));
+                    }
+                }
             } else if seq != this.seen_alert && prefs.desktop_mode && !this.shape.floating() {
                 this.seen_alert = seq;
                 this.last_activity = Instant::now();
@@ -254,6 +310,9 @@ impl WidgetView {
             copied_seq0,
             away_since: None,
             leaving: false,
+            island: Island::Rest,
+            morph_pending: false,
+            morph: Morph { from: (MINI_W, 0., 12.), to: (MINI_W, MINI_H, 12.), start: Instant::now(), dur: 0.32, grow: true },
             _subs: subs,
             _ticker: ticker,
             _float: float,
@@ -294,8 +353,64 @@ impl WidgetView {
         self.store.read(cx).copied_seq > self.copied_seq0
     }
 
+    fn island_size(&self, i: &Island, _cx: &App) -> (f32, f32, f32) {
+        match i {
+            Island::Rest => (MINI_W, MINI_H, 12.),
+            Island::Panel => (PANEL_W, PANEL_H, NOTCH_R),
+            Island::Alert(a) => {
+                let code = matches!(a, Alert::Code(_));
+                (NOTCH_W, if code { 174. } else { 104. }, NOTCH_R)
+            }
+        }
+    }
+
+    fn set_island(&mut self, to: Island) {
+        let from = self.morph.now();
+        let grow = !matches!(to, Island::Rest);
+        // sizes are filled in by the next render (needs cx); store target for now
+        self.island = to;
+        self.morph = Morph { from, to: from, start: Instant::now(), dur: if grow { 0.42 } else { 0.30 }, grow };
+        self.morph_pending = true;
+        self.away_since = None;
+    }
+
     fn float_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let age = self.born.elapsed();
+        if self.shape == Shape::Mini {
+            let hovered = window.is_window_hovered();
+            match &self.island {
+                Island::Rest => {
+                    if hovered {
+                        if self.away_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(90) {
+                            self.set_island(Island::Panel);
+                        }
+                    } else {
+                        self.away_since = None;
+                    }
+                }
+                Island::Panel => {
+                    if hovered || self.morph.start.elapsed() < Duration::from_millis(500) {
+                        self.away_since = None;
+                    } else if self.away_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(320) {
+                        self.set_island(Island::Rest);
+                    }
+                }
+                Island::Alert(a) => {
+                    let is_code = matches!(a, Alert::Code(_));
+                    if self.was_copied(cx) {
+                        if self.away_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(1400) {
+                            self.set_island(Island::Rest);
+                        }
+                    } else if hovered {
+                        self.born = Instant::now() - Duration::from_secs(2);
+                    } else if age > Duration::from_secs(if is_code { 14 } else { 8 }) {
+                        self.set_island(Island::Rest);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
         let here = window.is_window_hovered() || util::cursor_in_corner();
         match self.shape {
             Shape::Mini => {
@@ -678,40 +793,82 @@ impl WidgetView {
 
 
 impl WidgetView {
-    // ---------------- floating: resting notch ----------------
-    /// Black tab glued to the top edge: the M, a pink dot and the count. Hover opens it.
-    fn mini(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    // ---------------- floating: the island ----------------
+    fn island_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.morph_pending {
+            self.morph_pending = false;
+            let target = self.island_size(&self.island.clone(), cx);
+            self.morph.to = target;
+        }
+        let (w, h, r) = self.morph.now();
+        let grow = self.morph.grow;
+        let e = self.morph.eased();
+        if !self.morph.done() {
+            window.request_animation_frame();
+        }
+        // clicks outside the black shape go to whatever is underneath
+        util::set_window_region(window, NOTCH_W - w, 0., w, h + 1., r);
+
+        let content: AnyElement = match self.island.clone() {
+            Island::Rest => {
+                let o = if grow { smooth((e - 0.4) / 0.6) } else { smooth((e - 0.6) / 0.4) };
+                self.mini_content(cx).opacity(o).into_any_element()
+            }
+            Island::Panel => {
+                let o = if grow { smooth((e - 0.45) / 0.55) } else { 0. };
+                div().absolute().top_0().right_0().w(px(PANEL_W)).h(px(PANEL_H)).opacity(o).mt(px(8. * (1. - o))).child(self.panel(cx)).into_any_element()
+            }
+            Island::Alert(_) => {
+                let o = if grow { smooth((e - 0.35) / 0.65) } else { 0. };
+                div().absolute().top_0().right_0().w(px(NOTCH_W)).h(px(PANEL_H)).opacity(o).child(self.alert_view(true, cx)).into_any_element()
+            }
+        };
+        div()
+            .id("w-island")
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .w(px(w))
+                    .h(px(h))
+                    .rounded_bl(px(r))
+                    .overflow_hidden()
+                    .bg(ink())
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    fn mini_content(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let st = self.store.read(cx);
         let unread = st.unread_total;
         let has_code = !st.otps.is_empty();
         div()
             .id("w-mini")
-            .size_full()
+            .absolute()
+            .top_0()
+            .right_0()
+            .w(px(MINI_W))
+            .h(px(MINI_H))
+            .px_3()
             .flex()
-            .justify_end()
+            .items_center()
+            .gap_2()
             .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| this.swap_to(Shape::Panel, false, cx)))
-            .child(
-                div()
-                    .w(px(MINI_W))
-                    .rounded_bl(px(14.))
-                    .rounded_br(px(14.))
-                    .bg(ink())
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(img(util::glyph_path()).w(px(16.)).h(px(12.)).flex_none())
-                    .child(div().flex_1())
-                    .when(has_code, |d| d.child(lucide("key-round", 12., pink())))
-                    .when(unread > 0, |d| {
-                        d.child(div().size(px(6.)).rounded_full().bg(pink()).with_animation("mini-dot", Animation::new(Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.4, 1.0)), |el, o| el.opacity(o)))
-                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg()).child(unread.to_string()))
-                    })
-                    // drops out of the screen edge
-                    .with_animation("mini-in", Animation::new(Duration::from_millis(320)), |el, t| el.h(px(MINI_H * out_quint(t))).opacity(smooth(t / 0.4))),
-            )
-            .into_any_element()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.set_island(Island::Panel);
+                cx.notify();
+            }))
+            .child(img(util::glyph_path()).w(px(16.)).h(px(12.)).flex_none())
+            .child(div().flex_1())
+            .when(has_code, |d| d.child(lucide("key-round", 12., pink())))
+            .when(unread > 0, |d| {
+                d.child(div().size(px(6.)).rounded_full().bg(pink()).with_animation("mini-dot", Animation::new(Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.4, 1.0)), |el, o| el.opacity(o)))
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg()).child(unread.to_string()))
+            })
     }
 
     // ---------------- floating: Peek ----------------
@@ -782,7 +939,7 @@ impl WidgetView {
         let copied = self.was_copied(cx);
         let open = self.open_main.clone();
         let open_rows = self.open_main.clone();
-        let leaving = self.leaving;
+        let _leaving = self.leaving;
 
         let rows: Vec<AnyElement> = recent
             .into_iter()
@@ -900,30 +1057,7 @@ impl WidgetView {
                     .children(rows),
             );
 
-        div()
-            .id("w-panel")
-            .size_full()
-            .flex()
-            .justify_end()
-            .child(
-                div()
-                    .relative()
-                    .overflow_hidden()
-                    .bg(ink())
-                    .child(body.with_animation(if leaving { "panel-body-out" } else { "panel-body" }, Animation::new(Duration::from_millis(if leaving { 160 } else { 520 })), move |el, t| {
-                        let p = if leaving { 1. - t } else { out_quint(phase(t, 0.4, 1.)) };
-                        el.opacity(p).mt(px(6. * (1. - p)))
-                    }))
-                    // grows out of the notch; folds back into it on the way out
-                    .with_animation(if leaving { "panel-out" } else { "panel-in" }, Animation::new(Duration::from_millis(if leaving { 250 } else { 460 })), move |el, t| {
-                        let e = if leaving { 1. - out_quint(t) } else { out_quint(t) };
-                        el.w(px(MINI_W + (PANEL_W - MINI_W) * e))
-                            .h(px(MINI_H + (PANEL_H - MINI_H) * e))
-                            .rounded_bl(px(14. + (NOTCH_R - 14.) * e))
-                            .rounded_br(px(14. + (NOTCH_R - 14.) * e))
-                    }),
-            )
-            .into_any_element()
+        div().id("w-panel").size_full().relative().child(body).into_any_element()
     }
 
     fn copy_button(&self, id: &'static str, copied: bool, dark: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -971,6 +1105,7 @@ impl WidgetView {
         let copy_btn = self.copy_button("al-copy", copied, notch, cx).into_any_element();
         let open = self.open_main.clone();
         let leaving = self.leaving;
+        let _ = leaving;
 
         let text_col = move |t: f32| {
             let p1 = out_quint(phase(t, 0.28, 0.55));
@@ -1047,38 +1182,25 @@ impl WidgetView {
                 if let Some(id) = &open_id {
                     open(Some(id.clone()), cx);
                 }
-                this.leave(cx);
+                if this.shape == Shape::Mini {
+                    this.set_island(Island::Rest);
+                    cx.notify();
+                } else {
+                    this.leave(cx);
+                }
             }));
 
         if notch {
             div()
                 .id("w-notch")
-                .size_full()
-                .relative()
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .with_animation(if leaving { "notch-out" } else { "notch-in" }, Animation::new(Duration::from_millis(if leaving { 250 } else { 1300 })), move |el, t| {
-                            let e = if leaving { 1. - out_quint(t) } else { out_quint(phase(t, 0., 0.35)) };
-                            let (bw, bh) = (MINI_W + (w - MINI_W) * e, MINI_H + (h - MINI_H) * e);
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .right_0()
-                                    .w(px(bw))
-                                    .h(px(bh))
-                                    .rounded_bl(px(14. + (NOTCH_R - 14.) * e))
-                                    .rounded_br(px(14. + (NOTCH_R - 14.) * e))
-                                    .overflow_hidden()
-                                    .bg(black())
-                                    .child(div().size_full().opacity(if leaving { e } else { 1. }).child(content(if leaving { 1. } else { t }))),
-                            )
-                        }),
-                )
+                .absolute()
+                .top_0()
+                .right_0()
+                .w(px(w))
+                .h(px(h))
+                .child(div().absolute().inset_0().with_animation("notch-content", Animation::new(Duration::from_millis(1200)), move |el, t| el.child(content(t))))
                 .child(clickable)
-                .child(div().absolute().top_0().right_0().w(px(w)).h(px(h)).child(overlay).with_animation("notch-ov", Animation::new(Duration::from_millis(1300)), |el, t| el.opacity(out_quint(phase(t, 0.3, 0.6)))))
+                .child(div().absolute().inset_0().child(overlay).with_animation("notch-ov", Animation::new(Duration::from_millis(1200)), |el, t| el.opacity(out_quint(phase(t, 0.3, 0.6)))))
                 .into_any_element()
         } else {
             div()
@@ -1112,13 +1234,13 @@ impl WidgetView {
 }
 
 impl Render for WidgetView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let el = match self.shape {
             Shape::Pill => self.pill(cx),
             Shape::Toast => self.toast(cx),
             Shape::Card => self.card(cx),
             Shape::Hidden => div().into_any_element(),
-            Shape::Mini => self.mini(cx),
+            Shape::Mini => self.island_view(window, cx),
             Shape::Peek => self.peek(cx),
             Shape::Panel => self.panel(cx),
             Shape::Notch | Shape::Slide => self.alert_view(self.shape == Shape::Notch, cx),

@@ -229,6 +229,10 @@ fn setup_floating(store: &Entity<Store>, wins: &Rc<RefCell<Windows>>, cx: &mut A
         if prefs.desktop_mode || w1.borrow().widget_shape == Some(Shape::Panel) {
             return;
         }
+        // the island morphs into the alert itself
+        if prefs.alert_style == midmail_core::prefs::AlertStyle::Notch && w1.borrow().widget_shape == Some(Shape::Mini) {
+            return;
+        }
         let shape = match prefs.alert_style {
             midmail_core::prefs::AlertStyle::Notch => Shape::Notch,
             midmail_core::prefs::AlertStyle::Toast => Shape::Slide,

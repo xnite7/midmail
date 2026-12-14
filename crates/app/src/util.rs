@@ -275,3 +275,29 @@ pub fn smooth_blur(window: &gpui_kit::Window) {
 
 #[cfg(not(windows))]
 pub fn smooth_blur(_window: &gpui_kit::Window) {}
+
+/// Clip a window to a rounded-corner rectangle (logical px, window-local); clicks outside
+/// fall through to the windows underneath. Only the bottom-left corner is rounded in practice:
+/// the shape is glued to the screen's top-right corner, so the other corners sit off-screen.
+#[cfg(windows)]
+pub fn set_window_region(window: &gpui_kit::Window, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    let Ok(hh) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::Win32(wh) = hh.as_raw() else { return };
+    let hwnd = wh.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    let s = window.scale_factor();
+    let px = |v: f32| (v * s).round() as i32;
+    let d = px(r * 2.).max(1);
+    // SAFETY: our own window; SetWindowRgn takes ownership of the region
+    unsafe {
+        // extend past the top/right edges so only the bottom-left corner shows rounding
+        let rgn = CreateRoundRectRgn(px(x), px(y) - d, px(x + w) + d, px(y + h), d, d);
+        if !rgn.is_null() {
+            SetWindowRgn(hwnd, rgn, 1);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_window_region(_window: &gpui_kit::Window, _x: f32, _y: f32, _w: f32, _h: f32, _r: f32) {}
