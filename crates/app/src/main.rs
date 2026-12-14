@@ -443,6 +443,7 @@ fn main() {
         let wins_for_close = wins.clone();
         let store_q = store.clone();
         let store_u = store.clone();
+        #[allow(unused_variables)]
         let store_floating = move |cx: &App| !store_q.read(cx).prefs.desktop_mode;
         cx.on_window_closed(move |cx, closed| {
             let mut w = wins_for_close.borrow_mut();

@@ -221,7 +221,7 @@ pub fn glyph_path() -> std::path::PathBuf {
 pub fn clear_window_chrome(window: &gpui_kit::Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY};
-    let Ok(h) = window.window_handle() else { return };
+    let Ok(h) = HasWindowHandle::window_handle(window) else { return };
     let RawWindowHandle::Win32(w) = h.as_raw() else { return };
     let hwnd = w.hwnd.get() as windows_sys::Win32::Foundation::HWND;
     let disabled: u32 = 1; // DWMNCRP_DISABLED: no non-client shadow
