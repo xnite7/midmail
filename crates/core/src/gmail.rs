@@ -102,7 +102,7 @@ pub(crate) fn parse_raw(account_id: &str, m: &RawMsg) -> Option<Message> {
     // Prefer our own HTML conversion: it keeps links ("go here" stays clickable).
     let body = match p.body_html(0) {
         Some(h) if !h.trim().is_empty() => crate::html::to_text(&h),
-        _ => p.body_text(0).map(|b| b.trim().to_string()).unwrap_or_default(),
+        _ => p.body_text(0).map(|b| crate::html::readable(b.trim())).unwrap_or_default(),
     };
     let date_ms: i64 = m.internal_date.parse().unwrap_or(0);
     let has_unsub = p.header("List-Unsubscribe").is_some();

@@ -1093,7 +1093,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
             return div().into_any_element();
         };
         let code = otp::extract(&m.subject, &format!("{}\n{}", m.snippet, midmail_core::html::plain(&m.body)), &m.from_name, &m.from_addr);
-        let body = if m.body.is_empty() { m.snippet.clone() } else { m.body.clone() };
+        let body = if m.body.is_empty() { m.snippet.clone() } else { midmail_core::html::readable(&m.body) };
         let (m_reply, m_arch, m_snz, m_trash, m_unread) = (m.clone(), m.clone(), m.clone(), m.clone(), m.clone());
         let (m_pin, m_mute, m_unsub, m_sum, m_ai, m_yes, m_no) = (m.clone(), m.clone(), m.clone(), m.clone(), m.clone(), m.clone(), m.clone());
         let plan = extras::unsub_plan(&m.extra);

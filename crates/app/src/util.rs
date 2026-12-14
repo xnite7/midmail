@@ -214,3 +214,24 @@ pub fn cursor_in_corner() -> bool {
 pub fn glyph_path() -> std::path::PathBuf {
     brand_file("midmail-glyph.svg", include_bytes!("../assets/midmail-glyph.svg"))
 }
+
+/// Floating widget windows: no Windows shadow or border, so nothing outlines the
+/// see-through window (the faint "square" around the capsule / panel).
+#[cfg(windows)]
+pub fn clear_window_chrome(window: &gpui_kit::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY};
+    let Ok(h) = window.window_handle() else { return };
+    let RawWindowHandle::Win32(w) = h.as_raw() else { return };
+    let hwnd = w.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    let disabled: u32 = 1; // DWMNCRP_DISABLED: no non-client shadow
+    let none: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
+    // SAFETY: valid HWND of our own window; pointers are to locals of the size passed
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY as u32, &disabled as *const u32 as *const _, 4);
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR as u32, &none as *const u32 as *const _, 4);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn clear_window_chrome(_window: &gpui_kit::Window) {}

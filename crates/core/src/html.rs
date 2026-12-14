@@ -181,6 +181,17 @@ pub fn to_text(html: &str) -> String {
     tidy.trim().to_string()
 }
 
+/// Some senders put raw HTML in the text/plain part. Spot that and convert it.
+pub fn looks_like_html(s: &str) -> bool {
+    let head: String = s.trim_start().chars().take(300).collect::<String>().to_ascii_lowercase();
+    head.starts_with("<!doctype") || head.starts_with("<html") || head.contains("<body") || (head.starts_with('<') && head.contains("</") && head.contains("<table"))
+}
+
+/// Body ready to show: HTML (even when it came as "text") becomes text with links.
+pub fn readable(body: &str) -> String {
+    if looks_like_html(body) { to_text(body) } else { body.to_string() }
+}
+
 /// Body with link markers turned back into plain text (for quoting, search, AI).
 pub fn plain(body: &str) -> String {
     if !body.contains(LINK_OPEN) {
@@ -203,6 +214,13 @@ pub fn plain(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_in_text_part() {
+        assert!(looks_like_html("<!DOCTYPE html>\n<html><body>Hi</body></html>"));
+        assert_eq!(readable("<!DOCTYPE html><html><head><title>x</title></head><body><p>Hi</p></body></html>"), "Hi");
+        assert!(!looks_like_html("Hello <b>there</b>"));
+    }
 
     #[test]
     fn entities() {

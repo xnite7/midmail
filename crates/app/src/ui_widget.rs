@@ -148,6 +148,8 @@ pub struct WidgetView {
     born: Instant,
     copied_seq0: u64,
     away_since: Option<Instant>,
+    /// fading out before the window closes
+    leaving: bool,
     _subs: Vec<Subscription>,
     _ticker: Task<()>,
     _float: Option<Task<()>>,
@@ -219,6 +221,7 @@ impl WidgetView {
             let s = store.read(cx);
             (s.last_alert.clone(), s.copied_seq)
         };
+        util::clear_window_chrome(window);
         // floating windows watch the cursor and fold away on their own
         let float = shape.floating().then(|| {
             cx.spawn_in(window, async move |this, cx| loop {
@@ -242,6 +245,7 @@ impl WidgetView {
             born: Instant::now(),
             copied_seq0,
             away_since: None,
+            leaving: false,
             _subs: subs,
             _ticker: ticker,
             _float: float,
@@ -261,6 +265,20 @@ impl WidgetView {
         .detach();
     }
 
+    /// Play the exit (fade + lift) and then close the window.
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        if self.leaving {
+            return;
+        }
+        self.leaving = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(230)).await;
+            let _ = this.update(cx, |this, cx| this.swap_to(Shape::Hidden, false, cx));
+        })
+        .detach();
+    }
+
     fn was_copied(&self, cx: &App) -> bool {
         self.store.read(cx).copied_seq > self.copied_seq0
     }
@@ -274,19 +292,19 @@ impl WidgetView {
                 if here || age < Duration::from_millis(900) {
                     self.away_since = None;
                 } else if self.away_since.get_or_insert_with(Instant::now).elapsed() > grace {
-                    self.swap_to(Shape::Hidden, false, cx);
+                    self.leave(cx);
                 }
             }
             Shape::Notch | Shape::Slide => {
                 let is_code = matches!(self.alert, Some(Alert::Code(_)));
                 if self.was_copied(cx) {
                     if self.away_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(1400) {
-                        self.swap_to(Shape::Hidden, false, cx);
+                        self.leave(cx);
                     }
                 } else if window.is_window_hovered() {
                     self.born = Instant::now() - Duration::from_secs(2);
                 } else if age > Duration::from_secs(if is_code { 14 } else { 8 }) {
-                    self.swap_to(Shape::Hidden, false, cx);
+                    self.leave(cx);
                 }
             }
             _ => {}
@@ -744,7 +762,7 @@ impl WidgetView {
                     )
                     .on_click(move |_, _, cx| open(Some(id.clone()), cx))
                     .with_animation(SharedString::from(format!("pn-in-{i}")), Animation::new(Duration::from_millis(560 + 45 * i as u64)), move |el, t| {
-                        let start = (0.25 + 0.06 * i as f32).min(0.7);
+                        let start = (0.5 + 0.05 * i as f32).min(0.85);
                         let p = out_quint(phase(t, start, 1.));
                         el.opacity(p).mt(px(10. * (1. - p)))
                     })
@@ -837,7 +855,10 @@ impl WidgetView {
                     .border_1()
                     .border_color(hsla(0., 0., 1., 0.08))
                     .child(img(util::grain_path()).absolute().inset_0().size_full().object_fit(ObjectFit::Cover).opacity(0.45))
-                    .child(body)
+                    .child(body.with_animation("panel-body", Animation::new(Duration::from_millis(560)), |el, t| {
+                        let p = out_quint(phase(t, 0.45, 1.));
+                        el.opacity(p).mt(px(8. * (1. - p)))
+                    }))
                     .with_animation("panel-in", Animation::new(Duration::from_millis(560)), |el, t| {
                         let e = out_quint(t);
                         el.w(px(PEEK_W + (PANEL_W - PEEK_W) * e))
@@ -968,7 +989,7 @@ impl WidgetView {
                 if let Some(id) = &open_id {
                     open(Some(id.clone()), cx);
                 }
-                this.swap_to(Shape::Hidden, false, cx);
+                this.leave(cx);
             }));
 
         if notch {
@@ -1038,7 +1059,7 @@ impl WidgetView {
 
 impl Render for WidgetView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.shape {
+        let el = match self.shape {
             Shape::Pill => self.pill(cx),
             Shape::Toast => self.toast(cx),
             Shape::Card => self.card(cx),
@@ -1046,6 +1067,16 @@ impl Render for WidgetView {
             Shape::Peek => self.peek(cx),
             Shape::Panel => self.panel(cx),
             Shape::Notch | Shape::Slide => self.alert_view(self.shape == Shape::Notch, cx),
+        };
+        if self.leaving {
+            let up = if self.shape == Shape::Slide { 0. } else { -10. };
+            let right = if self.shape == Shape::Slide { 40. } else { 0. };
+            return div()
+                .size_full()
+                .child(el)
+                .with_animation("leave", Animation::new(Duration::from_millis(220)).with_easing(ease_in_out), move |d, t| d.opacity(1. - t).mt(px(up * t)).ml(px(right * t)))
+                .into_any_element();
         }
+        el
     }
 }

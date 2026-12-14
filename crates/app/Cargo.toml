@@ -21,7 +21,8 @@ notify-rust = "4"
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.19", default-features = false }
 global-hotkey = "0.7"
-windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Graphics_Dwm"] }
+raw-window-handle = "0.6"
 
 [build-dependencies]
 winresource = "0.1"
