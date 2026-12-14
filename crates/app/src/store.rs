@@ -34,6 +34,7 @@ pub struct Store {
     pub sort: (SortBy, bool),
     /// a newer build is unpacked and waiting for a restart
     pub update_ready: Option<u64>,
+    refetched: std::collections::HashSet<String>,
     /// newest unread *Important* mail across accounts (widget)
     pub recent_unread: Vec<Message>,
     pub counts: Counts,
@@ -78,6 +79,7 @@ impl Store {
             reminder_msgs: vec![],
             sort: (SortBy::Date, true),
             update_ready: None,
+            refetched: Default::default(),
             recent: vec![],
             copied_seq: 0,
             connecting: false,
@@ -202,6 +204,22 @@ impl Store {
         if let Ok(Some(m)) = self.db.get_message(id) {
             if m.unread {
                 self.engine.mark_read(&m, true);
+            }
+            // mail saved by older builds lost its links: grab a fresh copy once
+            let stale = m.account_id.starts_with("gmail:") && !m.body.contains(midmail_core::html::LINK_OPEN) && self.refetched.insert(m.id.clone());
+            if stale {
+                let rx = self.engine.refetch(&m);
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Some(fresh)) = rx.await {
+                        let _ = this.update(cx, |s, cx| {
+                            if s.selected.as_ref().is_some_and(|x| x.id == fresh.id) {
+                                s.selected = Some(Message { unread: false, ..fresh });
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
             }
             self.selected = Some(Message { unread: false, ..m });
             self.reload_data();

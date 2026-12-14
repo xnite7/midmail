@@ -76,7 +76,7 @@ fn row_to_message(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         from_addr: r.get(6)?,
         to_addrs: r.get(7)?,
         subject: r.get(8)?,
-        snippet: r.get(9)?,
+        snippet: crate::html::decode_entities(&r.get::<_, String>(9)?),
         body: r.get(10)?,
         date: r.get(11)?,
         unread: r.get::<_, i64>(12)? != 0,

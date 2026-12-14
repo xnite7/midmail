@@ -99,8 +99,11 @@ pub(crate) fn parse_raw(account_id: &str, m: &RawMsg) -> Option<Message> {
         .to()
         .map(|a| a.iter().filter_map(|x| x.address()).collect::<Vec<_>>().join(", "))
         .unwrap_or_default();
-    // body_text(0) converts HTML to text when there is no text/plain part.
-    let body = p.body_text(0).map(|b| b.trim().to_string()).unwrap_or_default();
+    // Prefer our own HTML conversion: it keeps links ("go here" stays clickable).
+    let body = match p.body_html(0) {
+        Some(h) if !h.trim().is_empty() => crate::html::to_text(&h),
+        _ => p.body_text(0).map(|b| b.trim().to_string()).unwrap_or_default(),
+    };
     let date_ms: i64 = m.internal_date.parse().unwrap_or(0);
     let has_unsub = p.header("List-Unsubscribe").is_some();
     let bulk = crate::triage::is_bulk(&from_addr, &from_name, &body, has_unsub);
@@ -114,7 +117,7 @@ pub(crate) fn parse_raw(account_id: &str, m: &RawMsg) -> Option<Message> {
         from_addr,
         to_addrs,
         subject: p.subject().unwrap_or("").to_string(),
-        snippet: m.snippet.clone(),
+        snippet: crate::html::decode_entities(&m.snippet),
         body,
         date: date_ms / 1000,
         unread: m.labels.iter().any(|l| l == "UNREAD"),

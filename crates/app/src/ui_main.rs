@@ -65,18 +65,67 @@ fn linkify(id: &'static str, body: &str) -> AnyElement {
     let mut text = String::new();
     let mut ranges = vec![];
     let mut urls = vec![];
+    // 1) links from HTML ("go here" -> url) arrive as marked spans
+    let mut bare = String::new();
+    let mut marked: Vec<(std::ops::Range<usize>, String)> = vec![];
+    let mut rest = body;
+    while let Some(a) = rest.find(midmail_core::html::LINK_OPEN) {
+        bare.push_str(&rest[..a]);
+        let after = &rest[a + midmail_core::html::LINK_OPEN.len_utf8()..];
+        let (Some(m), Some(c)) = (after.find(midmail_core::html::LINK_MID), after.find(midmail_core::html::LINK_CLOSE)) else {
+            rest = after;
+            continue;
+        };
+        if m > c {
+            rest = after;
+            continue;
+        }
+        let label = &after[..m];
+        let url = &after[m + midmail_core::html::LINK_MID.len_utf8()..c];
+        let start = bare.len();
+        // a label that is itself a URL gets shortened like a bare link
+        let shown = if label.starts_with("http") { short_url(label) } else { label.to_string() };
+        bare.push_str(&shown);
+        marked.push((start..bare.len(), url.to_string()));
+        rest = &after[c + midmail_core::html::LINK_CLOSE.len_utf8()..];
+    }
+    bare.push_str(rest);
+    // 2) bare URLs typed in plain-text mail
     let mut last = 0;
-    for m in re.find_iter(body) {
+    let mut mi = 0;
+    for m in re.find_iter(&bare) {
+        if marked.iter().any(|(r, _)| r.start < m.end() && m.start() < r.end) {
+            continue;
+        }
+        while mi < marked.len() && marked[mi].0.start < m.start() {
+            let (r, u) = &marked[mi];
+            text.push_str(&bare[last..r.start]);
+            let s0 = text.len();
+            text.push_str(&bare[r.clone()]);
+            ranges.push(s0..text.len());
+            urls.push(u.clone());
+            last = r.end;
+            mi += 1;
+        }
         let url = m.as_str().trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        text.push_str(&body[last..m.start()]);
-        let short = short_url(url);
+        text.push_str(&bare[last..m.start()]);
         let start = text.len();
-        text.push_str(&short);
+        text.push_str(&short_url(url));
         ranges.push(start..text.len());
         urls.push(url.to_string());
         last = m.start() + url.len();
     }
-    text.push_str(&body[last..]);
+    while mi < marked.len() {
+        let (r, u) = &marked[mi];
+        text.push_str(&bare[last..r.start]);
+        let s0 = text.len();
+        text.push_str(&bare[r.clone()]);
+        ranges.push(s0..text.len());
+        urls.push(u.clone());
+        last = r.end;
+        mi += 1;
+    }
+    text.push_str(&bare[last..]);
     let link = HighlightStyle {
         color: Some(hsla(0.903, 0.85, 0.6, 1.)),
         underline: Some(UnderlineStyle { thickness: px(1.), color: Some(hsla(0.903, 0.85, 0.6, 0.5)), wavy: false }),
@@ -334,7 +383,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
             subject.update(cx, |s, cx| s.set_value(util::re_subject(&m.subject), window, cx));
             // Gmail doesn't add the quoted original for us; Outlook's reply endpoint does.
             if provider == Some(Provider::Gmail) {
-                let q = format!("{sig}\n\n{}", util::quote(&m.body, m.sender_display(), m.date));
+                let q = format!("{sig}\n\n{}", util::quote(&midmail_core::html::plain(&m.body), m.sender_display(), m.date));
                 body.update(cx, |s, cx| s.set_value(q, window, cx));
             }
             reply_to = Some(ReplyTo {
@@ -537,7 +586,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
             self.toast("Add anthropic_api_key to config.toml first", cx);
             return;
         }
-        let text = format!("From: {}\nSubject: {}\n\n{}", m.from_addr, m.subject, if m.body.is_empty() { &m.snippet } else { &m.body });
+        let text = format!("From: {}\nSubject: {}\n\n{}", m.from_addr, m.subject, if m.body.is_empty() { m.snippet.clone() } else { midmail_core::html::plain(&m.body) });
         let text: String = text.chars().take(12_000).collect();
         let rx = engine.ask_ai(if draft_reply { midmail_core::ai::REPLY_SYSTEM } else { midmail_core::ai::SUMMARY_SYSTEM }, text);
         self.ai_busy = true;
@@ -1043,7 +1092,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
             self.reading = false;
             return div().into_any_element();
         };
-        let code = otp::extract(&m.subject, &format!("{}\n{}", m.snippet, m.body), &m.from_name, &m.from_addr);
+        let code = otp::extract(&m.subject, &format!("{}\n{}", m.snippet, midmail_core::html::plain(&m.body)), &m.from_name, &m.from_addr);
         let body = if m.body.is_empty() { m.snippet.clone() } else { m.body.clone() };
         let (m_reply, m_arch, m_snz, m_trash, m_unread) = (m.clone(), m.clone(), m.clone(), m.clone(), m.clone());
         let (m_pin, m_mute, m_unsub, m_sum, m_ai, m_yes, m_no) = (m.clone(), m.clone(), m.clone(), m.clone(), m.clone(), m.clone(), m.clone());
@@ -1483,6 +1532,37 @@ subs.push(cx.observe(&store, |this, store, cx| {
         let field = |label: &'static str, input: &Entity<InputState>| {
             div().flex().flex_col().gap_1().child(div().text_xs().text_color(th.muted_foreground).child(label)).child(Input::new(input))
         };
+        type Act = fn(&mut MailView, &mut Context<MailView>);
+        let seg = |id: &'static str, opts: Vec<(&'static str, bool, Act)>, cx: &mut Context<Self>| {
+            let th = th.clone();
+            div()
+                .flex()
+                .p(px(3.))
+                .gap(px(3.))
+                .rounded_lg()
+                .bg(th.muted_foreground.opacity(0.12))
+                .children(opts.into_iter().enumerate().map(|(i, (label, on, f))| {
+                    let th = th.clone();
+                    div()
+                        .id(SharedString::from(format!("{id}-{i}")))
+                        .flex_1()
+                        .flex()
+                        .justify_center()
+                        .px_3()
+                        .py(px(5.))
+                        .rounded_md()
+                        .text_sm()
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(th.background).shadow_sm().font_weight(FontWeight::SEMIBOLD))
+                        .when(!on, |d| d.text_color(th.muted_foreground).hover(|d| d.text_color(th.foreground)))
+                        .active(|d| d.opacity(0.7))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            f(this, cx);
+                            cx.notify();
+                        }))
+                }))
+        };
         let toggle = |id: &'static str, label: &'static str, tipt: &'static str, on: bool, cx: &mut Context<Self>, f: fn(&mut Self, &mut Context<Self>)| {
             let th = th.clone();
             div()
@@ -1624,15 +1704,15 @@ subs.push(cx.observe(&store, |this, store, cx| {
                             )
                             .child(
                                 card("Appearance", None)
-                                    .child(toggle("t-sys", "Match Windows", "Light or dark, whatever Windows is set to", prefs.theme == ThemePref::System, cx, |this, cx| {
-                                        this.store.update(cx, |s, cx| s.set_prefs(|p| p.theme = ThemePref::System, cx))
-                                    }))
-                                    .child(toggle("t-light", "Light", "Always light", prefs.theme == ThemePref::Light, cx, |this, cx| {
-                                        this.store.update(cx, |s, cx| s.set_prefs(|p| p.theme = ThemePref::Light, cx))
-                                    }))
-                                    .child(toggle("t-dark", "Dark", "Always dark", prefs.theme == ThemePref::Dark, cx, |this, cx| {
-                                        this.store.update(cx, |s, cx| s.set_prefs(|p| p.theme = ThemePref::Dark, cx))
-                                    }))
+                                    .child(seg(
+                                        "theme",
+                                        vec![
+                                            ("Match Windows", prefs.theme == ThemePref::System, |t, cx| t.store.update(cx, |s, cx| s.set_prefs(|p| p.theme = ThemePref::System, cx))),
+                                            ("Light", prefs.theme == ThemePref::Light, |t, cx| t.store.update(cx, |s, cx| s.set_prefs(|p| p.theme = ThemePref::Light, cx))),
+                                            ("Dark", prefs.theme == ThemePref::Dark, |t, cx| t.store.update(cx, |s, cx| s.set_prefs(|p| p.theme = ThemePref::Dark, cx))),
+                                        ],
+                                        cx,
+                                    ))
                                     .child(toggle("t-glass", "Translucent glass", "See-through window with your desktop blurred behind it", prefs.glass, cx, |this, cx| {
                                         this.store.update(cx, |s, cx| s.set_prefs(|p| p.glass = !p.glass, cx))
                                     })),
@@ -1648,12 +1728,15 @@ subs.push(cx.observe(&store, |this, store, cx| {
                                         this.store.update(cx, |s, cx| s.set_prefs(|p| p.desktop_mode = !p.desktop_mode, cx))
                                     }))
                                     .when(!prefs.desktop_mode, |d| {
-                                        d.child(toggle("t-notch", "Codes and new mail: black notch from the corner", "Melts out of the top-right screen edge", prefs.alert_style == AlertStyle::Notch, cx, |this, cx| {
-                                            this.store.update(cx, |s, cx| s.set_prefs(|p| p.alert_style = AlertStyle::Notch, cx))
-                                        }))
-                                        .child(toggle("t-slide", "Codes and new mail: toast that slides in", "A light card slides in from the right", prefs.alert_style == AlertStyle::Toast, cx, |this, cx| {
-                                            this.store.update(cx, |s, cx| s.set_prefs(|p| p.alert_style = AlertStyle::Toast, cx))
-                                        }))
+                                        d.child(div().pt_1().text_xs().text_color(th.muted_foreground).child("New codes and mail show as"))
+                                        .child(seg(
+                                            "alert",
+                                            vec![
+                                                ("Black notch", prefs.alert_style == AlertStyle::Notch, |t, cx| t.store.update(cx, |s, cx| s.set_prefs(|p| p.alert_style = AlertStyle::Notch, cx))),
+                                                ("Sliding toast", prefs.alert_style == AlertStyle::Toast, |t, cx| t.store.update(cx, |s, cx| s.set_prefs(|p| p.alert_style = AlertStyle::Toast, cx))),
+                                            ],
+                                            cx,
+                                        ))
                                     })
                                     .when(prefs.desktop_mode, |d| {
                                         d.child(toggle("t-keep", "Keep the widget expanded", "Never folds into the small pill", prefs.keep_expanded, cx, |this, cx| {

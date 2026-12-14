@@ -292,6 +292,30 @@ impl Engine {
         let _ = self.s.events.try_send(e);
     }
 
+    /// Re-download one Gmail message (bodies saved before links were kept). Resolves to the fresh copy.
+    pub fn refetch(self: &Arc<Self>, m: &Message) -> tokio::sync::oneshot::Receiver<Option<Message>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let me = self.clone();
+        let m = m.clone();
+        self.rt.spawn(async move {
+            let r: Result<Option<Message>> = async {
+                let acc = me.s.db.accounts()?.into_iter().find(|a| a.id == m.account_id).ok_or_else(|| anyhow!("account not found"))?;
+                if acc.provider != Provider::Gmail {
+                    return Ok(None);
+                }
+                let tok = me.s.auth.access_token(acc.provider, &acc.id).await?;
+                if let gmail::Fetched::Msg(fresh) = gmail::fetch_one(&me.s.http, &tok, &acc.id, &m.remote_id).await? {
+                    me.s.db.upsert_message(&fresh)?;
+                    return Ok(me.s.db.get_message(&m.id)?);
+                }
+                Ok(None)
+            }
+            .await;
+            let _ = tx.send(r.ok().flatten());
+        });
+        rx
+    }
+
     fn remote_action<F>(self: &Arc<Self>, m: Message, f: F)
     where
         F: FnOnce(reqwest::Client, String, Account, Message) -> futures::future::BoxFuture<'static, Result<()>> + Send + 'static,

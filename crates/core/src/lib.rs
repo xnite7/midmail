@@ -10,6 +10,7 @@ pub mod paths;
 pub mod provider;
 pub mod brand_icons;
 pub mod extras;
+pub mod html;
 pub mod ai;
 pub mod labels;
 pub mod outbox;
