@@ -19,6 +19,7 @@ use gpui_kit::component::Icon;
 use crate::avatar;
 use crate::store::{Alert, Store};
 use crate::util;
+use crate::smooth::Smooth;
 
 pub const CARD_W: f32 = 344.0;
 pub const CARD_H: f32 = 480.0;
@@ -82,7 +83,7 @@ impl Spring {
         self.from = self.x;
         self.to = to;
         // opening: soft and a little bouncy (liquid); closing: firmer, no wobble
-        (self.k, self.zeta) = if bouncy { (300., 0.72) } else { (420., 0.95) };
+        (self.k, self.zeta) = if bouncy { (340., 0.9) } else { (420., 0.95) };
         self.last = Instant::now();
     }
     fn step(&mut self) {
@@ -239,6 +240,8 @@ pub struct WidgetView {
     born_island: Instant,
     /// the detached Shift-preview card: 0 hidden .. 1 shown
     card: Spring,
+    /// glide for the panel's mail list
+    list_smooth: Smooth,
     _subs: Vec<Subscription>,
     _ticker: Task<()>,
     _float: Option<Task<()>>,
@@ -355,6 +358,7 @@ impl WidgetView {
                 sp
             },
             card: Spring::new([0.; 3]),
+            list_smooth: Smooth::new(ScrollHandle::new()),
             born_island: Instant::now(),
             _subs: subs,
             _ticker: ticker,
@@ -416,6 +420,9 @@ impl WidgetView {
         self.card.go([if matches!(to, Island::Preview(_)) { 1. } else { 0. }, 0., 0.], true);
         self.island = to;
         self.born_island = Instant::now();
+        if matches!(self.island, Island::Panel) {
+            self.list_smooth.reset();
+        }
         self.spring.go(size, bouncy);
         self.away_since = None;
     }
@@ -877,7 +884,8 @@ impl WidgetView {
         let p = self.spring.progress();
         let opening = !matches!(self.island, Island::Rest | Island::Hidden);
         let card = self.card.x[0].clamp(0., 1.2);
-        if !self.spring.settled() || !self.card.settled() {
+        let gliding = self.list_smooth.step();
+        if !self.spring.settled() || !self.card.settled() || gliding {
             window.request_animation_frame();
         }
         // clicks outside the black shapes reach whatever is underneath
@@ -896,6 +904,7 @@ impl WidgetView {
                 let o = smooth((p - 0.5) / 0.5);
                 self.mini_content(cx).opacity(o).into_any_element()
             }
+            Island::Panel if reveal <= 0.001 => div().into_any_element(),
             Island::Panel => div().absolute().top_0().right_0().w(px(PANEL_W)).h(px(PANEL_H)).opacity(reveal).mt(px(10. * (1. - reveal))).child(self.panel(cx)).into_any_element(),
             Island::Alert(_) => div().absolute().top_0().right_0().w(px(NOTCH_W)).h(px(PANEL_H)).opacity(reveal).child(self.alert_view(true, cx)).into_any_element(),
             Island::Compact(m) | Island::Preview(m) => self.mail_pill(&m, cx).opacity(reveal.max(if matches!(self.island, Island::Preview(_)) { 1. } else { 0. })).into_any_element(),
@@ -1186,8 +1195,8 @@ impl WidgetView {
                             .child(div().text_sm().truncate().text_color(if unread { fg() } else { dim() }).child(m.subject.clone())),
                     )
                     .on_click(move |_, _, cx| open(Some(id.clone()), cx))
-                    .with_animation(SharedString::from(format!("pn-in-{i}")), Animation::new(Duration::from_millis(560 + 45 * i as u64)), move |el, t| {
-                        let start = (0.5 + 0.05 * i as f32).min(0.85);
+                    .with_animation(SharedString::from(format!("pn-in-{i}")), Animation::new(Duration::from_millis(380 + 35 * i as u64)), move |el, t| {
+                        let start = (0.08 * i as f32).min(0.6);
                         let p = out_quint(phase(t, start, 1.));
                         el.opacity(p).mt(px(10. * (1. - p)))
                     })
@@ -1260,6 +1269,13 @@ impl WidgetView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.list_smooth.handle)
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                        if this.list_smooth.wheel(ev) {
+                            window.request_animation_frame();
+                            cx.notify();
+                        }
+                    }))
                     .px_2()
                     .pb_3()
                     .when(no_accounts, |d| d.child(div().p_4().text_sm().text_color(dim()).child("Open midmail to add an account.")))
