@@ -990,6 +990,8 @@ subs.push(cx.observe(&store, |this, store, cx| {
                         let ctx_m = m.clone();
                         let pills = labels::labels(&m);
                         let dark = th.is_dark();
+                        // the hovered row's colour, made opaque, for the action strip behind the buttons
+                        let hover_solid = th.background.blend(th.list_active).alpha(1.);
                         let has_att = !m.extra.attachments.is_empty();
                         let snoozed = m.snoozed_until > midmail_core::now();
                         let weight = if m.unread { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
@@ -1092,13 +1094,18 @@ subs.push(cx.observe(&store, |this, store, cx| {
                                                 div()
                                                     .absolute()
                                                     .right_0()
+                                                    .top_0()
+                                                    .bottom_0()
                                                     .flex()
+                                                    .items_center()
                                                     .gap_1()
-                                                    .px_1()
-                                                    .rounded_lg()
-                                                    .bg(th.list_active)
+                                                    .pl_1()
+                                                    .pr_1()
+                                                    .bg(hover_solid)
                                                     .invisible()
                                                     .group_hover(grp.clone(), |s| s.visible())
+                                                    // text under the buttons fades out instead of colliding with them
+                                                    .child(div().absolute().top_0().bottom_0().left(px(-72.)).w(px(72.)).bg(linear_gradient(90., linear_color_stop(hover_solid.opacity(0.), 0.), linear_color_stop(hover_solid, 1.))))
                                                     .when(!snoozed, |d| {
                                                         d.child(Button::new(SharedString::from(format!("pn-{}", m.id))).ghost().small().icon(ic(if m.pinned { "pin-off" } else { "pin" })).tooltip(if m.pinned { "Unpin" } else { "Pin to top" }).on_click(cx.listener(move |this, _, _, cx| {
                                                             let on = !m_pin.pinned;
