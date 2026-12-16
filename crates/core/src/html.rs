@@ -15,7 +15,9 @@ pub fn decode_entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let end = rest[..rest.len().min(12)].find(';');
+        // look a few chars ahead for ';' (by char, so emoji / zero-width chars can't split)
+        let window = rest.char_indices().nth(12).map_or(rest.len(), |(i, _)| i);
+        let end = rest[..window].find(';');
         let decoded = end.and_then(|e| {
             let ent = &rest[1..e];
             let c = match ent {
@@ -340,6 +342,15 @@ mod tests {
         assert_eq!(lines[1], format!("Hello {BOLD_OPEN}Sultan{BOLD_CLOSE}, total due"));
         assert_eq!(lines[2], format!("{HEAD}2AED 2,630"));
         assert_eq!(plain(&t).trim(), "Your invoice\n\nHello Sultan, total due\n\nAED 2,630\n\nThanks");
+    }
+
+    #[test]
+    fn entity_near_multibyte_chars() {
+        // a stray '&' followed by zero-width joiners used to crash the app
+        let s = "&nbsp;\u{200c}&\u{200c}\u{200c}\u{200c}\u{200c}\u{200c} x";
+        let _ = decode_entities(s);
+        assert_eq!(decode_entities("&amp;\u{200c}"), "&\u{200c}");
+        assert_eq!(decode_entities("&😀😀😀😀;"), "&😀😀😀😀;");
     }
 
     #[test]
