@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod avatar;
+mod crashlog;
 mod intro;
 mod smooth;
 mod thumb;
@@ -372,6 +373,7 @@ pub fn apply_theme(pref: midmail_core::prefs::ThemePref, cx: &mut App) {
 }
 
 fn main() {
+    crashlog::install();
     // Single instance: a second launch would double-poll your mail, so it just exits.
     // After a self-update the old process is still closing; give it a few seconds.
     let updated = std::env::args().any(|a| a == "--updated");
