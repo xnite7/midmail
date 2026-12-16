@@ -3,6 +3,7 @@
 
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -286,6 +287,9 @@ pub struct MailView {
     store: Entity<Store>,
     search: Entity<InputState>,
     compose: Option<Compose>,
+    /// settings: glass see-through amount and custom tint hue
+    clear_slider: Entity<SliderState>,
+    hue_slider: Entity<SliderState>,
     reading: bool,
     menu_open: bool,
     snooze_for: Option<Message>,
@@ -367,10 +371,27 @@ subs.push(cx.observe(&store, |this, store, cx| {
         store.update(cx, |s, cx| s.reload(cx)); // also kicks off logo downloads
         let had_accounts = !store.read(cx).accounts.is_empty();
         let list_scroll = UniformListScrollHandle::new();
+        let p0 = store.read(cx).prefs;
+        let clear_slider = cx.new(|_| SliderState::new().min(0.).max(100.).step(1.).default_value((p0.glass_clear * 100.).round()));
+        let hue_slider = cx.new(|_| SliderState::new().min(0.).max(360.).step(1.).default_value((p0.glass_tint.unwrap_or(0.83) * 360.).round()));
+        subs.push(cx.subscribe_in(&clear_slider, window, |this, _, ev: &SliderEvent, _, cx| {
+            if let SliderEvent::Change(v) = ev {
+                let v = (v.start() / 100.).clamp(0., 1.);
+                this.store.update(cx, |s, cx| s.set_prefs(|p| p.glass_clear = v, cx));
+            }
+        }));
+        subs.push(cx.subscribe_in(&hue_slider, window, |this, _, ev: &SliderEvent, _, cx| {
+            if let SliderEvent::Change(v) = ev {
+                let h = (v.start() / 360.).clamp(0., 1.);
+                this.store.update(cx, |s, cx| s.set_prefs(|p| p.glass_tint = Some(h), cx));
+            }
+        }));
         let mut this = Self {
             store,
             search,
             compose: None,
+            clear_slider,
+            hue_slider,
             reading: false,
             menu_open: false,
             snooze_for: None,
@@ -398,6 +419,9 @@ subs.push(cx.observe(&store, |this, store, cx| {
         this.seen_account_seq = this.store.read(cx).account_seq;
         if had_accounts {
             this.start_splash(cx);
+        }
+        if std::env::var("MIDMAIL_OPEN").as_deref() == Ok("settings") {
+            this.open_settings(window, cx);
         }
         this
     }
@@ -1799,6 +1823,90 @@ subs.push(cx.observe(&store, |this, store, cx| {
             .into_any_element()
     }
 
+    /// writing an email: not a moment to restart for an update
+    pub fn busy(&self) -> bool {
+        self.compose.is_some()
+    }
+
+    /// Settings → Appearance, under "Translucent glass": how see-through, and the tint.
+    fn glass_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let th = cx.theme().clone();
+        let prefs = self.store.read(cx).prefs;
+        let pct = (prefs.glass_clear * 100.).round() as i32;
+        let swatches: [(&'static str, Option<f32>); 8] = [
+            ("midnite", None),
+            ("Pink", Some(0.9)),
+            ("Purple", Some(0.76)),
+            ("Blue", Some(0.6)),
+            ("Teal", Some(0.48)),
+            ("Green", Some(0.36)),
+            ("Amber", Some(0.1)),
+            ("Red", Some(0.0)),
+        ];
+        let row = |label: &'static str| div().w(px(92.)).flex_none().text_sm().text_color(th.muted_foreground).child(label);
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pl_8()
+            .pr_2()
+            .py_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().id("lbl-clear").child(row("See-through")).tooltip(tip("Left: more solid. Right: more of your blurred desktop shows through")))
+                    .child(div().flex_1().child(Slider::new(&self.clear_slider)))
+                    .child(div().w(px(40.)).text_right().text_sm().text_color(th.muted_foreground).child(format!("{pct}%"))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(row("Tint"))
+                    .child(div().flex().flex_wrap().gap_2().children(swatches.into_iter().map(|(name, hue)| {
+                        let on = match (prefs.glass_tint, hue) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => (a - b).abs() < 0.005,
+                            _ => false,
+                        };
+                        let fill = match hue {
+                            None => linear_gradient(135., linear_color_stop(hsla(0.76, 0.6, 0.45, 1.), 0.), linear_color_stop(hsla(0.6, 0.6, 0.45, 1.), 1.)),
+                            Some(h) => linear_gradient(135., linear_color_stop(hsla(h, 0.65, 0.5, 1.), 0.), linear_color_stop(hsla((h + 0.05) % 1., 0.6, 0.4, 1.), 1.)),
+                        };
+                        div()
+                            .id(SharedString::from(format!("tint-{name}")))
+                            .size(px(22.))
+                            .rounded_full()
+                            .bg(fill)
+                            .cursor_pointer()
+                            .border_2()
+                            .border_color(if on { th.foreground } else { transparent_black() })
+                            .hover(|d| d.opacity(0.8))
+                            .tooltip(tip(name))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.store.update(cx, |s, cx| s.set_prefs(|p| p.glass_tint = hue, cx));
+                                if let Some(h) = hue {
+                                    this.hue_slider.update(cx, |sl, cx| sl.set_value((h * 360.).round(), window, cx));
+                                }
+                                cx.notify();
+                            }))
+                    }))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(row("Custom"))
+                    .child(div().flex_1().child(Slider::new(&self.hue_slider)))
+                    .child(div().size(px(18.)).flex_none().rounded_full().bg(hsla(prefs.glass_tint.unwrap_or(0.83), 0.65, 0.5, 1.))),
+            )
+            .into_any_element()
+    }
+
     fn settings_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let th = cx.theme().clone();
         let Some(st) = self.settings.as_ref() else { return div().into_any_element() };
@@ -2007,7 +2115,8 @@ subs.push(cx.observe(&store, |this, store, cx| {
                                     ))
                                     .child(toggle("t-glass", "Translucent glass", "See-through window with your desktop blurred behind it", prefs.glass, cx, |this, cx| {
                                         this.store.update(cx, |s, cx| s.set_prefs(|p| p.glass = !p.glass, cx))
-                                    })),
+                                    }))
+                                    .when(prefs.glass, |d| d.child(self.glass_controls(cx))),
                             )
                             .child(
                                 card("Notifications and widget", None)
@@ -2075,7 +2184,11 @@ impl Render for MailView {
         }
         let dark = cx.theme().is_dark();
         // glass lets the blurred desktop through
-        let alpha = if glass { 0.62 } else { 0.97 };
+        let (clear, tint) = {
+            let p = &self.store.read(cx).prefs;
+            (p.glass_clear, p.glass_tint)
+        };
+        let alpha = if glass { 0.97 - 0.72 * clear.clamp(0., 1.) } else { 0.97 };
         let a = self.list_smooth.step();
         let b = self.reader_smooth.step();
         let c = self.settings_smooth.step();
@@ -2186,9 +2299,9 @@ impl Render for MailView {
                     .map(|d| if glass { d.rounded(px(8.)) } else { d.rounded_2xl() })
                     .overflow_hidden()
                     .bg(if dark {
-                        linear_gradient(135., linear_color_stop(hsla(0.76, 0.35, 0.11, alpha), 0.), linear_color_stop(hsla(0.62, 0.35, 0.09, alpha), 1.))
+                        match tint { Some(h) => linear_gradient(135., linear_color_stop(hsla(h, 0.45, 0.12, alpha), 0.), linear_color_stop(hsla((h + 0.05) % 1., 0.4, 0.08, alpha), 1.)), None => linear_gradient(135., linear_color_stop(hsla(0.76, 0.35, 0.11, alpha), 0.), linear_color_stop(hsla(0.62, 0.35, 0.09, alpha), 1.)) }
                     } else {
-                        linear_gradient(135., linear_color_stop(hsla(0.72, 0.85, 0.90, alpha), 0.), linear_color_stop(hsla(0.56, 0.85, 0.91, alpha), 1.))
+                        match tint { Some(h) => linear_gradient(135., linear_color_stop(hsla(h, 0.8, 0.91, alpha), 0.), linear_color_stop(hsla((h + 0.05) % 1., 0.75, 0.9, alpha), 1.)), None => linear_gradient(135., linear_color_stop(hsla(0.72, 0.85, 0.90, alpha), 0.), linear_color_stop(hsla(0.56, 0.85, 0.91, alpha), 1.)) }
                     })
                     .child(
                         div()

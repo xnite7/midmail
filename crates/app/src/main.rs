@@ -304,29 +304,56 @@ pub fn restart(show_window: bool, cx: &mut App) {
     }
 }
 
-/// Check GitHub shortly after start, then every 3 hours. A new build installs itself; if the
-/// main window isn't open we restart right away, otherwise a "Restart to update" button shows.
+/// Updates install themselves: check GitHub shortly after start and then every 20 minutes. Once a
+/// new build is downloaded we switch to it at the first quiet moment: the main window closed or
+/// in the background, and no email being written. It restarts quietly into the tray/notch.
 fn setup_updates(store: &Entity<Store>, wins: &Rc<RefCell<Windows>>, cx: &mut App) {
     let (store, wins) = (store.clone(), wins.clone());
     cx.spawn(async move |cx| {
         let mut wait = std::time::Duration::from_secs(15);
         loop {
             cx.background_executor().timer(wait).await;
-            wait = std::time::Duration::from_secs(3 * 3600);
-            if cx.update(|cx| store.read(cx).update_ready.is_some()) {
+            wait = std::time::Duration::from_secs(20 * 60);
+            if cx.update(|cx| store.read(cx).update_ready.is_none()) {
+                let rx = cx.update(|cx| store.read(cx).engine.update());
+                if let Ok(Ok(Some(build))) = rx.await {
+                    cx.update(|cx| {
+                        store.update(cx, |s, cx| {
+                            s.update_ready = Some(build);
+                            cx.notify();
+                        })
+                    });
+                }
+            }
+            if cx.update(|cx| store.read(cx).update_ready.is_none()) {
                 continue;
             }
-            let rx = cx.update(|cx| store.read(cx).engine.update());
-            if let Ok(Ok(Some(build))) = rx.await {
-                cx.update(|cx| {
-                    store.update(cx, |s, cx| {
-                        s.update_ready = Some(build);
-                        cx.notify();
-                    });
-                    if wins.borrow().main.is_none() {
-                        restart(false, cx);
+            // downloaded: wait for a quiet moment, checking every 20 seconds
+            loop {
+                let applied = cx.update(|cx| {
+                    let main = wins.borrow().main.clone();
+                    match main {
+                        None => {
+                            restart(false, cx);
+                            true
+                        }
+                        Some((h, view)) => {
+                            let writing = view.read(cx).busy();
+                            let in_front = h.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false);
+                            if !writing && !in_front {
+                                // quietly: never pop a window up over whatever you're doing
+                                restart(false, cx);
+                                true
+                            } else {
+                                false
+                            }
+                        }
                     }
                 });
+                if applied {
+                    return;
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(20)).await;
             }
         }
     })

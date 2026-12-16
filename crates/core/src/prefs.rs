@@ -26,7 +26,7 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Prefs {
     /// false = floating: always top-right, above everything, toasts on new mail.
     /// true  = desktop widget: sits on the desktop like a normal widget.
@@ -48,11 +48,21 @@ pub struct Prefs {
     /// see-through window with the desktop blurred behind it
     #[serde(default = "yes")]
     pub glass: bool,
+    /// glass: 0 = nearly solid .. 1 = mostly see-through
+    #[serde(default = "half")]
+    pub glass_clear: f32,
+    /// glass tint as a hue 0..1; None = the midnite purple-blue gradient
+    #[serde(default)]
+    pub glass_tint: Option<f32>,
+}
+
+fn half() -> f32 {
+    0.5
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { desktop_mode: false, keep_expanded: false, desktop_on_top: false, alert_style: AlertStyle::Notch, theme: ThemePref::System, notch_autohide: false, glass: true }
+        Self { desktop_mode: false, keep_expanded: false, desktop_on_top: false, alert_style: AlertStyle::Notch, theme: ThemePref::System, notch_autohide: false, glass: true, glass_clear: 0.5, glass_tint: None }
     }
 }
 
