@@ -62,7 +62,21 @@ fn short_url(u: &str) -> String {
 }
 
 /// Email body with clickable links, each shortened so a tracking URL doesn't eat five lines.
-fn linkify(id: impl Into<ElementId>, body: &str) -> AnyElement {
+/// Right-click on a link: (url, where) → show the link menu.
+type LinkMenu = std::rc::Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App)>;
+
+/// Open a link in the default browser (via the shell, never Explorer).
+fn open_link(u: &str, cx: &mut App) {
+    let u = u.trim();
+    let has_scheme = u.split_once(':').is_some_and(|(s, _)| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)));
+    if has_scheme {
+        cx.open_url(u);
+    } else {
+        cx.open_url(&format!("https://{u}"));
+    }
+}
+
+fn linkify(id: impl Into<ElementId>, body: &str, on_menu: LinkMenu) -> AnyElement {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| regex::Regex::new(r#"https?://[^\s<>"'\])]+"#).unwrap());
     let mut text = String::new();
@@ -166,17 +180,39 @@ fn linkify(id: impl Into<ElementId>, body: &str) -> AnyElement {
     highlights.retain(|(b, _)| !ranges.iter().any(|l| l.start < b.end && b.start < l.end));
     highlights.extend(ranges.iter().map(|r| (r.clone(), link)));
     highlights.sort_by_key(|(r, _)| r.start);
-    InteractiveText::new(id, StyledText::new(text).with_highlights(highlights))
-        .on_click(ranges, move |ix, _, _| {
-            if let Some(u) = urls.get(ix) {
-                util::open_path(std::path::Path::new(u));
+    // which link the pointer is on, and whether this press was a right-click (menu, not open)
+    let hovered: std::rc::Rc<std::cell::Cell<Option<usize>>> = Default::default();
+    let right: std::rc::Rc<std::cell::Cell<bool>> = Default::default();
+    let urls = std::rc::Rc::new(urls);
+    let link_ranges = ranges.clone();
+    let (h1, r1, r2, u1, u2) = (hovered.clone(), right.clone(), right.clone(), urls.clone(), urls.clone());
+    let text_el = InteractiveText::new(id, StyledText::new(text).with_highlights(highlights))
+        .on_hover(move |ix, _, _, _| {
+            h1.set(ix.and_then(|c| link_ranges.iter().position(|r| r.contains(&c))));
+        })
+        .on_click(ranges, move |ix, _, cx| {
+            if r1.get() {
+                return;
+            }
+            if let Some(u) = u1.get(ix) {
+                open_link(u, cx);
+            }
+        });
+    div()
+        .on_mouse_down(MouseButton::Left, move |_, _, _| r2.set(false))
+        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            right.set(true);
+            if let Some(u) = hovered.get().and_then(|i| u2.get(i)) {
+                on_menu(u.clone(), ev.position, window, cx);
+                cx.stop_propagation();
             }
         })
+        .child(text_el)
         .into_any_element()
 }
 
 /// Email body with its shape: headings bigger, paragraphs spaced, bold and links kept.
-fn rich_body(body: &str) -> AnyElement {
+fn rich_body(body: &str, on_menu: LinkMenu) -> AnyElement {
     use midmail_core::html::{FORMATTED, HEAD};
     enum Block {
         Head(u8, String),
@@ -227,9 +263,9 @@ fn rich_body(body: &str) -> AnyElement {
                     2 => d.text_xl(),
                     _ => d.text_lg(),
                 })
-                .child(linkify(("body-h", i), &t))
+                .child(linkify(("body-h", i), &t, on_menu.clone()))
                 .into_any_element(),
-            Block::Para(t) => div().text_sm().line_height(relative(1.65)).child(linkify(("body-p", i), &t)).into_any_element(),
+            Block::Para(t) => div().text_sm().line_height(relative(1.65)).child(linkify(("body-p", i), &t, on_menu.clone())).into_any_element(),
         }))
         .into_any_element()
 }
@@ -301,6 +337,8 @@ pub struct MailView {
     settings: Option<SettingsState>,
     /// right-click menu: which mail, where
     ctx_menu: Option<(Message, Point<Pixels>)>,
+    /// right-clicked link in the reader: (url, where)
+    link_menu: Option<(String, Point<Pixels>)>,
     /// big attachment preview: (name, file, preview image)
     lightbox: Option<(String, String, Option<std::path::PathBuf>)>,
     thumbs_asked: std::collections::HashSet<String>,
@@ -402,6 +440,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
             sig_edit: None,
             settings: None,
             ctx_menu: None,
+            link_menu: None,
             lightbox: None,
             thumbs_asked: Default::default(),
             glass_applied: None,
@@ -689,7 +728,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
                             this.store.update(cx, |s, cx| s.reload(cx));
                             this.toast("Unsubscribed. Moved to Done", cx);
                         } else {
-                            util::open_path(std::path::Path::new(&url));
+                            open_link(&url, cx);
                             this.toast("One click didn't work, opened their page instead", cx);
                         }
                     });
@@ -697,7 +736,7 @@ subs.push(cx.observe(&store, |this, store, cx| {
                 .detach();
             }
             UnsubPlan::OpenUrl(url) => {
-                util::open_path(std::path::Path::new(&url));
+                open_link(&url, cx);
                 self.toast("Opened their unsubscribe page", cx);
             }
             UnsubPlan::Mailto { addr, subject } => {
@@ -1428,7 +1467,15 @@ subs.push(cx.observe(&store, |this, store, cx| {
                                         })),
                                 ))
                             })
-                            .child(rich_body(&body)),
+                            .child(rich_body(&body, {
+                                let v = cx.entity().downgrade();
+                                std::rc::Rc::new(move |url: String, pos: Point<Pixels>, _: &mut Window, cx: &mut App| {
+                                    let _ = v.update(cx, |this, cx| {
+                                        this.link_menu = Some((url, pos));
+                                        cx.notify();
+                                    });
+                                })
+                            })),
                     ),
             )
             .into_any_element()
@@ -1690,6 +1737,61 @@ subs.push(cx.observe(&store, |this, store, cx| {
                             }))
                     }))
                     .with_animation("row-menu-in", glide(160), |el, t| el.opacity(t).mt(px(-4. * (1. - t)))),
+            ),
+        )
+        .into_any_element()
+    }
+
+    fn link_menu_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let th = cx.theme().clone();
+        let Some((url, pos)) = self.link_menu.clone() else { return div().into_any_element() };
+        let item = |i: usize, label: &'static str, icon: &'static str| {
+            let th = th.clone();
+            div()
+                .id(SharedString::from(format!("lm-{i}")))
+                .px_2()
+                .py(px(6.))
+                .rounded_lg()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|d| d.bg(th.list_active))
+                .active(|d| d.opacity(0.7))
+                .child(glyph(icon, 14., th.muted_foreground))
+                .child(label)
+        };
+        let (u1, u2) = (url.clone(), url.clone());
+        deferred(
+            anchored().position(pos).snap_to_window_with_margin(px(8.)).child(
+                div()
+                    .id("link-menu")
+                    .occlude()
+                    .w(px(250.))
+                    .p_1()
+                    .rounded_xl()
+                    .bg(th.popover)
+                    .border_1()
+                    .border_color(th.border)
+                    .shadow_lg()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.link_menu = None;
+                        cx.notify();
+                    }))
+                    .child(div().px_2().pt_1().pb(px(6.)).text_xs().text_color(th.muted_foreground).truncate().child(short_url(&url)))
+                    .child(item(0, "Open link", "external-link").on_click(cx.listener(move |this, _, _, cx| {
+                        this.link_menu = None;
+                        open_link(&u1, cx);
+                        cx.notify();
+                    })))
+                    .child(item(1, "Copy link", "copy").on_click(cx.listener(move |this, _, _, cx| {
+                        this.link_menu = None;
+                        cx.write_to_clipboard(ClipboardItem::new_string(u2.clone()));
+                        this.toast("Link copied", cx);
+                        cx.notify();
+                    })))
+                    .with_animation("link-menu-in", glide(160), |el, t| el.opacity(t).mt(px(-4. * (1. - t)))),
             ),
         )
         .into_any_element()
@@ -2062,8 +2164,8 @@ subs.push(cx.observe(&store, |this, store, cx| {
                                         div()
                                             .flex()
                                             .gap_2()
-                                            .child(Button::new("open-gcp").ghost().small().icon(ic("external-link")).label("Google Cloud").tooltip("Credentials page: create an OAuth client of type Desktop app").on_click(|_, _, _| util::open_path(std::path::Path::new("https://console.cloud.google.com/apis/credentials"))))
-                                            .child(Button::new("open-entra").ghost().small().icon(ic("external-link")).label("Microsoft Entra").tooltip("App registrations: new registration, redirect http://localhost").on_click(|_, _, _| util::open_path(std::path::Path::new("https://entra.microsoft.com")))),
+                                            .child(Button::new("open-gcp").ghost().small().icon(ic("external-link")).label("Google Cloud").tooltip("Credentials page: create an OAuth client of type Desktop app").on_click(|_, _, cx| open_link("https://console.cloud.google.com/apis/credentials", cx)))
+                                            .child(Button::new("open-entra").ghost().small().icon(ic("external-link")).label("Microsoft Entra").tooltip("App registrations: new registration, redirect http://localhost").on_click(|_, _, cx| open_link("https://entra.microsoft.com", cx))),
                                     ),
                             )
                             .child(
@@ -2238,6 +2340,7 @@ impl Render for MailView {
         let zones = (cx.has_active_drag() && !no_accounts && !self.reading && self.compose.is_none()).then(|| self.drop_zones(cx));
         let toast_act = self.toast_act;
         let row_menu = self.ctx_menu.is_some().then(|| self.row_menu(cx));
+        let link_menu = self.link_menu.is_some().then(|| self.link_menu_view(cx));
         let lightbox = self.lightbox.is_some().then(|| self.lightbox_view(cx));
         let connecting = self.store.read(cx).connecting;
         let intro_view: Option<AnyElement> = if connecting || self.splash.is_some() {
@@ -2318,6 +2421,7 @@ impl Render for MailView {
                     .when_some(intro_view, |d, v| d.child(v))
                     .when_some(lightbox, |d, v| d.child(v))
                     .when_some(row_menu, |d, v| d.child(v))
+                    .when_some(link_menu, |d, v| d.child(v))
                     .when_some(menu, |d, m| d.child(m))
                     .when_some(modal, |d, m| d.child(m))
                     .when_some(sig_modal, |d, m| d.child(m))
